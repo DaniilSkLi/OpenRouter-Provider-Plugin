@@ -1,14 +1,21 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { endpointUrl, isOpenRouterModel, normalizeModelID, shortModelID } from "../src/model.ts"
+import { endpointUrl, isOpenRouterModel, modelWithRoutingVariant, normalizeModelID, shortModelID } from "../src/model.ts"
 
 test("normalizes OpenCode and routing model variants", () => {
   assert.equal(normalizeModelID("openrouter/~anthropic/claude-sonnet-latest"), "anthropic/claude-sonnet-latest")
   assert.equal(normalizeModelID("openai/gpt-5:nitro"), "openai/gpt-5")
   assert.equal(normalizeModelID("google/gemini-2.5-flash:floor"), "google/gemini-2.5-flash")
   assert.equal(normalizeModelID("google/gemma-3-4b-it:free"), "google/gemma-3-4b-it:free")
+  assert.equal(normalizeModelID("google/gemma-3-4b-it:free:nitro:exacto"), "google/gemma-3-4b-it:free")
   assert.equal(isOpenRouterModel("openrouter", "openai/gpt-5"), true)
   assert.equal(isOpenRouterModel("anthropic", "claude-sonnet"), false)
+})
+
+test("replaces routing variants while preserving catalog suffixes", () => {
+  assert.equal(modelWithRoutingVariant("openai/gpt-5", "nitro"), "openai/gpt-5:nitro")
+  assert.equal(modelWithRoutingVariant("google/gemma-3-4b-it:free:floor", "exacto"), "google/gemma-3-4b-it:free:exacto")
+  assert.equal(modelWithRoutingVariant("openai/gpt-5:nitro", "floor"), "openai/gpt-5:floor")
 })
 
 test("builds an encoded endpoint URL", () => {

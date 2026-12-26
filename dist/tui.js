@@ -59,12 +59,16 @@ function metricsLine(provider) {
 }
 
 // src/model.ts
-var ROUTING_SUFFIXES = /:(?:nitro|floor|exacto)$/i;
+var ROUTING_VARIANTS = /* @__PURE__ */ new Set(["nitro", "floor", "exacto", "online"]);
+function stripRoutingVariants(value) {
+  const [base, ...suffixes] = value.trim().split(":");
+  return [base, ...suffixes.filter((suffix) => !ROUTING_VARIANTS.has(suffix.toLowerCase()))].join(":");
+}
 function normalizeModelID(value) {
   let id = value.trim();
   if (id.toLowerCase().startsWith("openrouter/")) id = id.slice("openrouter/".length);
   if (id.startsWith("~")) id = id.slice(1);
-  return id.replace(ROUTING_SUFFIXES, "");
+  return stripRoutingVariants(id);
 }
 function isOpenRouterModel(providerID, modelID) {
   return providerID.toLowerCase() === "openrouter" && normalizeModelID(modelID).includes("/");
@@ -91,13 +95,41 @@ function endpointUrl(modelID, baseUrl = "https://openrouter.ai") {
 function providerSlug(tag) {
   return tag.split("/", 1)[0];
 }
-function representative(endpoints, slug) {
+var tierLabels = {
+  flex: "Flex",
+  priority: "Priority",
+  fast: "Priority",
+  ultrafast: "Ultrafast",
+  turbo: "Turbo",
+  highspeed: "Highspeed",
+  prime: "Prime"
+};
+var requestTiers = {
+  flex: "flex",
+  priority: "priority",
+  fast: "priority",
+  turbo: "priority",
+  highspeed: "priority",
+  prime: "priority",
+  ultrafast: "ultrafast",
+  default: "default"
+};
+function requestServiceTier(tag, serviceTier) {
+  const canonical = (serviceTier ?? "").trim().toLowerCase();
+  if (canonical === "default" || canonical === "flex" || canonical === "priority" || canonical === "ultrafast") {
+    return canonical;
+  }
+  const last = tag.split("/").filter(Boolean).at(-1)?.toLowerCase() ?? "";
+  return requestTiers[last] ?? "default";
+}
+function providerVariantLabel(tag) {
+  const segments = tag.split("/").slice(1).filter(Boolean);
+  if (segments.length === 0) return void 0;
+  return segments.map((segment) => tierLabels[segment.toLowerCase()] ?? segment).join(" \xB7 ");
+}
+function representative(endpoints) {
   return [...endpoints].sort((a, b) => {
-    const score = (endpoint) => {
-      let value = endpoint.tag === slug ? 0 : endpoint.service_tier == null || endpoint.service_tier === "default" ? 1 : 2;
-      if (endpoint.status !== void 0 && endpoint.status !== 0) value += 10;
-      return value;
-    };
+    const score = (endpoint) => endpoint.status !== void 0 && endpoint.status !== 0 ? 1 : 0;
     return score(a) - score(b);
   })[0];
 }
@@ -108,13 +140,12 @@ function groupProviders(endpoints) {
   const groups = /* @__PURE__ */ new Map();
   for (const endpoint of endpoints) {
     if (!endpoint || typeof endpoint.tag !== "string" || !endpoint.tag) continue;
-    const slug = providerSlug(endpoint.tag);
-    const group = groups.get(slug) ?? [];
+    const group = groups.get(endpoint.tag) ?? [];
     group.push(endpoint);
-    groups.set(slug, group);
+    groups.set(endpoint.tag, group);
   }
-  return [...groups.entries()].map(([slug, group]) => {
-    const endpoint = representative(group, slug);
+  return [...groups.entries()].map(([tag, group]) => {
+    const endpoint = representative(group);
     const scalar = (value) => {
       if (typeof value === "number" && Number.isFinite(value)) return value;
       if (typeof value === "object" && value !== null && "p50" in value) {
@@ -124,9 +155,12 @@ function groupProviders(endpoints) {
       return void 0;
     };
     const provider = {
-      slug,
-      name: endpoint.provider_name || endpoint.name.split("|", 1)[0].trim() || slug,
-      endpointTag: endpoint.tag,
+      slug: tag,
+      name: endpoint.provider_name || endpoint.name.split("|", 1)[0].trim() || providerSlug(tag),
+      endpointTag: tag,
+      providerSlug: providerSlug(tag),
+      variantLabel: providerVariantLabel(tag),
+      serviceTier: endpoint.service_tier ?? void 0,
       variantCount: group.length,
       status: endpoint.status,
       quantization: endpoint.quantization,
@@ -139,7 +173,7 @@ function groupProviders(endpoints) {
       throughput: scalar(endpoint.throughput_last_30m ?? firstMetric(group, "throughput_last_30m"))
     };
     return Object.fromEntries(Object.entries(provider).filter(([, value]) => value !== void 0));
-  }).sort((a, b) => a.name.localeCompare(b.name));
+  }).sort((a, b) => a.name.localeCompare(b.name) || (a.variantLabel ?? "").localeCompare(b.variantLabel ?? ""));
 }
 async function fetchProviders(modelID, options = {}) {
   const request = options.fetchImpl ?? fetch;
@@ -157,50 +191,80 @@ async function fetchProviders(modelID, options = {}) {
 }
 
 // src/providers.ts
-var providerSortOptions = [
-  { value: "name", label: "Provider name" },
-  { value: "input-asc", label: "Cheapest input" },
-  { value: "input-desc", label: "Most expensive input" },
-  { value: "output-asc", label: "Cheapest output" },
-  { value: "output-desc", label: "Most expensive output" },
-  { value: "cache-asc", label: "Cheapest cache" },
-  { value: "cache-desc", label: "Most expensive cache" },
-  { value: "latency-asc", label: "Lowest latency" },
-  { value: "throughput-desc", label: "Highest TPS" }
-];
-function providerSortLabel(sort) {
-  return providerSortOptions.find((option) => option.value === sort)?.label ?? providerSortOptions[0].label;
+var defaultProviderSort = { field: "name", direction: "asc" };
+function providerLabel(provider) {
+  return provider.variantLabel ? `${provider.name} \xB7 ${provider.variantLabel}` : provider.name;
 }
-function nextProviderSort(sort) {
-  const index = providerSortOptions.findIndex((option) => option.value === sort);
-  return providerSortOptions[(index + 1 + providerSortOptions.length) % providerSortOptions.length].value;
+function descendantEndpointTags(providers, tag) {
+  const prefix = `${tag}/`;
+  return [...new Set(providers.map((provider) => provider.slug).filter((slug) => slug.startsWith(prefix)))];
+}
+var providerSortFields = [
+  "name",
+  "input",
+  "output",
+  "cache",
+  "latency",
+  "throughput"
+];
+var sortFieldLabels = {
+  name: "Provider name",
+  input: "Input price",
+  output: "Output price",
+  cache: "Cache read",
+  latency: "Latency",
+  throughput: "Throughput"
+};
+function providerSortFieldLabel(field) {
+  return sortFieldLabels[field];
+}
+function nextProviderSortField(field) {
+  const index = providerSortFields.indexOf(field);
+  return providerSortFields[(index + 1 + providerSortFields.length) % providerSortFields.length];
+}
+function providerSortDirectionOptions(field) {
+  if (field === "name") {
+    return [{ value: "asc", label: "A\u2013Z" }, { value: "desc", label: "Z\u2013A" }];
+  }
+  return [{ value: "asc", label: "Lowest first" }, { value: "desc", label: "Highest first" }];
+}
+function providerSortDirectionLabel(sort) {
+  const options = providerSortDirectionOptions(sort.field);
+  return (options.find((option) => option.value === sort.direction) ?? options[0]).label;
+}
+function nextProviderSortDirection(sort) {
+  return { ...sort, direction: sort.direction === "asc" ? "desc" : "asc" };
 }
 function numeric(value) {
   if (value === null || value === void 0) return void 0;
   const result = typeof value === "string" && value.trim() === "" ? Number.NaN : Number(value);
   return Number.isFinite(result) ? result : void 0;
 }
-var sortKey = {
-  "input-asc": { key: "promptPrice", direction: 1 },
-  "input-desc": { key: "promptPrice", direction: -1 },
-  "output-asc": { key: "completionPrice", direction: 1 },
-  "output-desc": { key: "completionPrice", direction: -1 },
-  "cache-asc": { key: "cacheReadPrice", direction: 1 },
-  "cache-desc": { key: "cacheReadPrice", direction: -1 },
-  "latency-asc": { key: "latency", direction: 1 },
-  "throughput-desc": { key: "throughput", direction: -1 }
+var sortKeys = {
+  input: "promptPrice",
+  output: "completionPrice",
+  cache: "cacheReadPrice",
+  latency: "latency",
+  throughput: "throughput"
 };
-function sortProviders(providers, sort) {
+function compareLabels(a, b) {
+  return a.name.localeCompare(b.name) || (a.variantLabel ?? "").localeCompare(b.variantLabel ?? "");
+}
+function sortProviders(providers, sort = defaultProviderSort) {
   const result = [...providers];
-  if (sort === "name") return result.sort((a, b) => a.name.localeCompare(b.name));
-  const { key, direction } = sortKey[sort];
+  if (sort.field === "name") {
+    const sign2 = sort.direction === "asc" ? 1 : -1;
+    return result.sort((a, b) => sign2 * compareLabels(a, b));
+  }
+  const key = sortKeys[sort.field];
+  const sign = sort.direction === "asc" ? 1 : -1;
   return result.sort((a, b) => {
     const left = numeric(a[key]);
     const right = numeric(b[key]);
-    if (left === void 0 && right === void 0) return a.name.localeCompare(b.name);
+    if (left === void 0 && right === void 0) return compareLabels(a, b);
     if (left === void 0) return 1;
     if (right === void 0) return -1;
-    return (left - right) * direction || a.name.localeCompare(b.name);
+    return (left - right) * sign || compareLabels(a, b);
   });
 }
 function priceExtremes(providers) {
@@ -225,7 +289,7 @@ function priceExtreme(provider, key, extremes) {
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-var emptyState = () => ({ version: 1, selections: {}, sessions: {} });
+var emptyState = () => ({ version: 1, selections: {}, sessions: {}, routing: {}, matches: {} });
 function statePath(env = process.env) {
   if (env.OPENCODE_OPENROUTER_STATE_PATH) return env.OPENCODE_OPENROUTER_STATE_PATH;
   const configDir = env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode");
@@ -238,7 +302,9 @@ function readState(path = statePath()) {
     return {
       version: 1,
       selections: parsed.selections && typeof parsed.selections === "object" ? parsed.selections : {},
-      sessions: parsed.sessions && typeof parsed.sessions === "object" ? parsed.sessions : {}
+      sessions: parsed.sessions && typeof parsed.sessions === "object" ? parsed.sessions : {},
+      routing: parsed.routing && typeof parsed.routing === "object" ? parsed.routing : {},
+      matches: parsed.matches && typeof parsed.matches === "object" ? parsed.matches : {}
     };
   } catch {
     return emptyState();
@@ -258,15 +324,22 @@ function writeState(state, path = statePath()) {
 function getSelection(modelID, path = statePath()) {
   return readState(path).selections[normalizeModelID(modelID)];
 }
-function selectProvider(modelID, provider, providerName, path = statePath()) {
+function selectProvider(modelID, provider, providerName, details = {}, path = statePath()) {
   const id = normalizeModelID(modelID);
   const state = readState(path);
+  const match = details.match ?? "prefix";
   const selection = {
     modelID: id,
     provider,
     providerName,
-    selectedAt: Date.now()
+    selectedAt: Date.now(),
+    match
   };
+  if (match === "exact") {
+    if (details.serviceTier) selection.serviceTier = details.serviceTier;
+    const ignoreTags = details.ignoreTags ? [...new Set(details.ignoreTags.filter((tag) => tag.startsWith(`${provider}/`)))] : [];
+    if (ignoreTags.length) selection.ignoreTags = ignoreTags;
+  }
   state.selections[id] = selection;
   writeState(state, path);
   return selection;
@@ -275,6 +348,37 @@ function clearProvider(modelID, path = statePath()) {
   const state = readState(path);
   delete state.selections[normalizeModelID(modelID)];
   writeState(state, path);
+}
+function getRoutingSettings(modelID, path = statePath()) {
+  return readState(path).routing[normalizeModelID(modelID)] ?? {};
+}
+function getMatchMode(modelID, path = statePath()) {
+  return readState(path).matches[normalizeModelID(modelID)] ?? "exact";
+}
+function setMatchMode(modelID, match, path = statePath()) {
+  const id = normalizeModelID(modelID);
+  const state = readState(path);
+  if (match === "exact") delete state.matches[id];
+  else state.matches[id] = match;
+  writeState(state, path);
+  return match;
+}
+function setRoutingSettings(modelID, update, path = statePath()) {
+  const id = normalizeModelID(modelID);
+  const state = readState(path);
+  const next = { ...state.routing[id] };
+  if ("serviceTier" in update) {
+    if (update.serviceTier) next.serviceTier = update.serviceTier;
+    else delete next.serviceTier;
+  }
+  if ("variant" in update) {
+    if (update.variant) next.variant = update.variant;
+    else delete next.variant;
+  }
+  if (next.serviceTier || next.variant) state.routing[id] = next;
+  else delete state.routing[id];
+  writeState(state, path);
+  return next;
 }
 function mostRecentOpenRouterModel(path = statePath()) {
   let best;
@@ -286,6 +390,84 @@ function mostRecentOpenRouterModel(path = statePath()) {
 }
 
 // src/tui.tsx
+var serviceTierOptions = [{
+  value: void 0,
+  label: "auto",
+  description: "Leave inherited service tier untouched"
+}, {
+  value: "default",
+  label: "default (standard)",
+  description: "Use standard endpoints only"
+}, {
+  value: "flex",
+  label: "flex",
+  description: "Use the lower-priority flex tier"
+}, {
+  value: "priority",
+  label: "priority (fast)",
+  description: "Prefer the priority/fast tier"
+}, {
+  value: "ultrafast",
+  label: "ultrafast",
+  description: "Prefer the ultrafast tier"
+}];
+var routingVariantOptions = [{
+  value: void 0,
+  label: "none",
+  description: "Leave the model's routing variant untouched"
+}, {
+  value: "nitro",
+  label: '":nitro" (fastest)',
+  description: "Prioritize throughput and admit priority endpoints"
+}, {
+  value: "floor",
+  label: '":floor" (cheapest)',
+  description: "Prioritize low price and admit flex endpoints"
+}, {
+  value: "exacto",
+  label: '":exacto" (tool-calling)',
+  description: "Sort by tool-calling quality signals"
+}];
+function serviceTierOption(value) {
+  return serviceTierOptions.find((option) => option.value === value) ?? serviceTierOptions[0];
+}
+function routingVariantOption(value) {
+  return routingVariantOptions.find((option) => option.value === value) ?? routingVariantOptions[0];
+}
+function serviceTierLabel(value) {
+  return serviceTierOption(value).label;
+}
+function routingVariantLabel(value) {
+  return routingVariantOption(value).label;
+}
+function nextServiceTier(value) {
+  const index = serviceTierOptions.findIndex((option) => option.value === value);
+  return serviceTierOptions[(index + 1) % serviceTierOptions.length].value;
+}
+function nextRoutingVariant(value) {
+  const index = routingVariantOptions.findIndex((option) => option.value === value);
+  return routingVariantOptions[(index + 1) % routingVariantOptions.length].value;
+}
+function scopeLabel(match) {
+  return match === "exact" ? "Exact endpoint" : "Endpoint + children";
+}
+function selectionDetails(provider, providers, match) {
+  return match === "exact" ? {
+    match,
+    serviceTier: requestServiceTier(provider.endpointTag, provider.serviceTier),
+    ignoreTags: descendantEndpointTags(providers, provider.slug)
+  } : {
+    match
+  };
+}
+function applyMatchMode(modelID, match, providers) {
+  setMatchMode(modelID, match);
+  const selection = getSelection(modelID);
+  if (!selection) return;
+  const provider = providers.find((item) => item.slug === selection.provider);
+  if (!provider) return;
+  selectProvider(modelID, selection.provider, selection.providerName, selectionDetails(provider, providers, match));
+}
 function currentSessionID(ctx) {
   const route = ctx.ui.router.current();
   return route.type === "session" ? route.sessionID : void 0;
@@ -312,11 +494,11 @@ function toast(ctx, message, variant = "success") {
     duration: 4e3
   });
 }
-function choose(ctx, modelID, provider) {
+function choose(ctx, modelID, provider, match = "exact", providers = []) {
   try {
     if (provider) {
-      selectProvider(modelID, provider.slug, provider.name);
-      toast(ctx, `${shortModelID(modelID)} pinned to ${provider.name}. Fallbacks disabled.`);
+      selectProvider(modelID, provider.slug, provider.name, selectionDetails(provider, providers, match));
+      toast(ctx, `${shortModelID(modelID)} pinned to ${providerLabel(provider)}. Fallbacks disabled.`);
     } else {
       clearProvider(modelID);
       toast(ctx, `${shortModelID(modelID)} restored to automatic OpenRouter routing.`, "info");
@@ -325,7 +507,7 @@ function choose(ctx, modelID, provider) {
     toast(ctx, `Could not save provider selection: ${String(error)}`, "error");
   }
 }
-async function openDialog(ctx, sort = "name", loadedProviders) {
+async function openDialog(ctx, sort = defaultProviderSort, loadedProviders) {
   const modelID = currentModel(ctx, currentSessionID(ctx));
   if (!modelID) {
     await ctx.ui.dialog.alert({
@@ -339,18 +521,44 @@ async function openDialog(ctx, sort = "name", loadedProviders) {
       apiKey: await openRouterKey(ctx.client, process.env)
     });
     const selected = getSelection(modelID)?.provider;
+    const routing = getRoutingSettings(modelID);
+    const match = getMatchMode(modelID);
     const options = [{
-      title: `Sort: ${providerSortLabel(sort)}`,
-      value: {
-        changeSort: true
-      },
-      description: "Click to cycle through price, latency, and TPS sorting"
-    }, {
       title: `${selected ? "\u25CB" : "\u25CF"} Automatic routing`,
       value: {},
       description: "Let OpenRouter choose and fail over normally"
+    }, {
+      title: `Service tier: ${serviceTierLabel(routing.serviceTier)}`,
+      value: {
+        changeTier: true
+      },
+      description: serviceTierOption(routing.serviceTier).description
+    }, {
+      title: `Variant: ${routingVariantLabel(routing.variant)}`,
+      value: {
+        changeVariant: true
+      },
+      description: routingVariantOption(routing.variant).description
+    }, {
+      title: `Pin scope: ${scopeLabel(match)}`,
+      value: {
+        changeScope: true
+      },
+      description: match === "exact" ? "Route only to the selected endpoint" : "Allow the selected endpoint or any descendant under its slug prefix"
+    }, {
+      title: `Sort by: ${providerSortFieldLabel(sort.field)}`,
+      value: {
+        changeSortField: true
+      },
+      description: "Click to cycle through provider fields"
+    }, {
+      title: `Order: ${providerSortDirectionLabel(sort)}`,
+      value: {
+        changeOrder: true
+      },
+      description: "Click to reverse the sort direction"
     }, ...sortProviders(providers, sort).map((provider) => ({
-      title: `${selected === provider.slug ? "\u25CF" : "\u25CB"} ${provider.name}${provider.variantCount > 1 ? ` (+${provider.variantCount - 1} variants)` : ""}`,
+      title: `${selected === provider.slug ? "\u25CF" : "\u25CB"} ${providerLabel(provider)}${provider.variantCount > 1 ? ` (+${provider.variantCount - 1})` : ""}`,
       value: {
         provider
       },
@@ -366,8 +574,29 @@ async function openDialog(ctx, sort = "name", loadedProviders) {
       size: "xlarge"
     });
     const choice = await selection;
-    if (choice?.changeSort) await openDialog(ctx, nextProviderSort(sort), providers);
-    else if (choice) choose(ctx, modelID, choice.provider);
+    if (choice?.changeSortField) {
+      await openDialog(ctx, {
+        ...sort,
+        field: nextProviderSortField(sort.field)
+      }, providers);
+    } else if (choice?.changeOrder) {
+      await openDialog(ctx, nextProviderSortDirection(sort), providers);
+    } else if (choice?.changeScope) {
+      applyMatchMode(modelID, match === "exact" ? "prefix" : "exact", providers);
+      await openDialog(ctx, sort, providers);
+    } else if (choice?.changeTier) {
+      setRoutingSettings(modelID, {
+        serviceTier: nextServiceTier(routing.serviceTier) ?? null
+      });
+      await openDialog(ctx, sort, providers);
+    } else if (choice?.changeVariant) {
+      setRoutingSettings(modelID, {
+        variant: nextRoutingVariant(routing.variant) ?? null
+      });
+      await openDialog(ctx, sort, providers);
+    } else if (choice) {
+      choose(ctx, modelID, choice.provider, getMatchMode(modelID), providers);
+    }
   } catch (error) {
     await ctx.ui.dialog.alert({
       title: "OpenRouter Provider",
@@ -382,7 +611,7 @@ function ProviderPanel(props) {
   const theme = () => ctx.theme;
   const [open, setOpen] = createSignal(true);
   const [providers, setProviders] = createSignal([]);
-  const [sort, setSort] = createSignal("name");
+  const [sort, setSort] = createSignal(defaultProviderSort);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal("");
   const [refresh, setRefresh] = createSignal(0);
@@ -398,6 +627,16 @@ function ProviderPanel(props) {
     refresh();
     const id = modelID();
     return id ? getSelection(id) : void 0;
+  });
+  const routing = createMemo(() => {
+    selectionVersion();
+    const id = modelID();
+    return id ? getRoutingSettings(id) : {};
+  });
+  const match = createMemo(() => {
+    selectionVersion();
+    const id = modelID();
+    return id ? getMatchMode(id) : "exact";
   });
   const sortedProviders = createMemo(() => sortProviders(providers(), sort()));
   const extremes = createMemo(() => priceExtremes(providers()));
@@ -428,7 +667,29 @@ function ProviderPanel(props) {
   const select = (provider) => {
     const id = modelID();
     if (!id) return;
-    choose(ctx, id, provider);
+    choose(ctx, id, provider, match(), providers());
+    setSelectionVersion((value) => value + 1);
+  };
+  const cycleServiceTier = () => {
+    const id = modelID();
+    if (!id) return;
+    setRoutingSettings(id, {
+      serviceTier: nextServiceTier(routing().serviceTier) ?? null
+    });
+    setSelectionVersion((value) => value + 1);
+  };
+  const cycleVariant = () => {
+    const id = modelID();
+    if (!id) return;
+    setRoutingSettings(id, {
+      variant: nextRoutingVariant(routing().variant) ?? null
+    });
+    setSelectionVersion((value) => value + 1);
+  };
+  const cycleMatch = () => {
+    const id = modelID();
+    if (!id) return;
+    applyMatchMode(id, match() === "exact" ? "prefix" : "exact", providers());
     setSelectionVersion((value) => value + 1);
   };
   return (() => {
@@ -462,10 +723,10 @@ function ProviderPanel(props) {
           },
           get fallback() {
             return (() => {
-              var _el$25 = _$createElement("text");
-              _$insertNode(_el$25, _$createTextNode(`Select an OpenRouter model.`));
-              _$effect((_$p) => _$setProp(_el$25, "fg", theme().text.muted, _$p));
-              return _el$25;
+              var _el$50 = _$createElement("text");
+              _$insertNode(_el$50, _$createTextNode(`Select an OpenRouter model.`));
+              _$effect((_$p) => _$setProp(_el$50, "fg", theme().text.muted, _$p));
+              return _el$50;
             })();
           },
           get children() {
@@ -476,74 +737,166 @@ function ProviderPanel(props) {
               _$effect((_$p) => _$setProp(_el$9, "fg", theme().text.muted, _$p));
               return _el$9;
             })(), (() => {
-              var _el$0 = _$createElement("box"), _el$1 = _$createElement("text"), _el$11 = _$createElement("text"), _el$12 = _$createTextNode(` \u25BE`);
+              var _el$0 = _$createElement("box"), _el$1 = _$createElement("text"), _el$10 = _$createTextNode(` Automatic routing`), _el$11 = _$createElement("box"), _el$12 = _$createElement("text"), _el$14 = _$createElement("text"), _el$15 = _$createTextNode(` \u25BE`), _el$16 = _$createElement("box"), _el$17 = _$createElement("text"), _el$19 = _$createElement("text"), _el$20 = _$createTextNode(` \u25BE`);
               _$insertNode(_el$0, _el$1);
               _$insertNode(_el$0, _el$11);
-              _$setProp(_el$0, "flexDirection", "row");
-              _$setProp(_el$0, "gap", 1);
-              _$setProp(_el$0, "onMouseDown", () => setSort((value) => nextProviderSort(value)));
-              _$insertNode(_el$1, _$createTextNode(`Sort:`));
+              _$insertNode(_el$0, _el$16);
+              _$setProp(_el$0, "flexDirection", "column");
+              _$setProp(_el$0, "onMouseDown", () => select());
+              _$insertNode(_el$1, _el$10);
+              _$insert(_el$1, () => selected() ? "\u25CB" : "\u25CF", _el$10);
               _$insertNode(_el$11, _el$12);
-              _$insert(_el$11, () => providerSortLabel(sort()), _el$12);
+              _$insertNode(_el$11, _el$14);
+              _$setProp(_el$11, "flexDirection", "row");
+              _$setProp(_el$11, "gap", 1);
+              _$setProp(_el$11, "onMouseDown", (event) => {
+                event.stopPropagation();
+                cycleServiceTier();
+              });
+              _$insertNode(_el$12, _$createTextNode(`Service tier:`));
+              _$insertNode(_el$14, _el$15);
+              _$insert(_el$14, () => serviceTierLabel(routing().serviceTier), _el$15);
+              _$insertNode(_el$16, _el$17);
+              _$insertNode(_el$16, _el$19);
+              _$setProp(_el$16, "flexDirection", "row");
+              _$setProp(_el$16, "gap", 1);
+              _$setProp(_el$16, "onMouseDown", (event) => {
+                event.stopPropagation();
+                cycleVariant();
+              });
+              _$insertNode(_el$17, _$createTextNode(`Variant:`));
+              _$insertNode(_el$19, _el$20);
+              _$insert(_el$19, () => routingVariantLabel(routing().variant), _el$20);
+              _$insert(_el$0, _$createComponent(Show, {
+                get when() {
+                  return !selected();
+                },
+                get children() {
+                  var _el$21 = _$createElement("text");
+                  _$insertNode(_el$21, _$createTextNode(`fallbacks enabled`));
+                  _$effect((_$p) => _$setProp(_el$21, "fg", theme().text.muted, _$p));
+                  return _el$21;
+                }
+              }), null);
               _$effect((_p$) => {
-                var _v$ = theme().text.muted, _v$2 = theme().text.action.primary.base;
+                var _v$ = selected() ? theme().text.base : theme().text.feedback.success.base, _v$2 = theme().text.muted, _v$3 = theme().text.action.primary.base, _v$4 = theme().text.muted, _v$5 = theme().text.action.primary.base;
                 _v$ !== _p$.e && (_p$.e = _$setProp(_el$1, "fg", _v$, _p$.e));
-                _v$2 !== _p$.t && (_p$.t = _$setProp(_el$11, "fg", _v$2, _p$.t));
+                _v$2 !== _p$.t && (_p$.t = _$setProp(_el$12, "fg", _v$2, _p$.t));
+                _v$3 !== _p$.a && (_p$.a = _$setProp(_el$14, "fg", _v$3, _p$.a));
+                _v$4 !== _p$.o && (_p$.o = _$setProp(_el$17, "fg", _v$4, _p$.o));
+                _v$5 !== _p$.i && (_p$.i = _$setProp(_el$19, "fg", _v$5, _p$.i));
+                return _p$;
+              }, {
+                e: void 0,
+                t: void 0,
+                a: void 0,
+                o: void 0,
+                i: void 0
+              });
+              return _el$0;
+            })(), (() => {
+              var _el$23 = _$createElement("text");
+              _$insertNode(_el$23, _$createTextNode(` `));
+              return _el$23;
+            })(), (() => {
+              var _el$25 = _$createElement("text"), _el$26 = _$createTextNode(`Endpoints (`), _el$27 = _$createTextNode(`): `);
+              _$insertNode(_el$25, _el$26);
+              _$insertNode(_el$25, _el$27);
+              _$insert(_el$25, () => sortedProviders().length, _el$27);
+              _$effect((_$p) => _$setProp(_el$25, "fg", theme().text.action.primary.base, _$p));
+              return _el$25;
+            })(), (() => {
+              var _el$28 = _$createElement("box"), _el$29 = _$createElement("text"), _el$31 = _$createElement("text"), _el$32 = _$createTextNode(` \u25BE`);
+              _$insertNode(_el$28, _el$29);
+              _$insertNode(_el$28, _el$31);
+              _$setProp(_el$28, "flexDirection", "row");
+              _$setProp(_el$28, "gap", 1);
+              _$setProp(_el$28, "onMouseDown", cycleMatch);
+              _$insertNode(_el$29, _$createTextNode(`Pin scope:`));
+              _$insertNode(_el$31, _el$32);
+              _$insert(_el$31, () => scopeLabel(match()), _el$32);
+              _$effect((_p$) => {
+                var _v$6 = theme().text.muted, _v$7 = theme().text.action.primary.base;
+                _v$6 !== _p$.e && (_p$.e = _$setProp(_el$29, "fg", _v$6, _p$.e));
+                _v$7 !== _p$.t && (_p$.t = _$setProp(_el$31, "fg", _v$7, _p$.t));
                 return _p$;
               }, {
                 e: void 0,
                 t: void 0
               });
-              return _el$0;
+              return _el$28;
             })(), (() => {
-              var _el$13 = _$createElement("box"), _el$14 = _$createElement("text"), _el$15 = _$createTextNode(` Automatic routing`);
-              _$insertNode(_el$13, _el$14);
-              _$setProp(_el$13, "flexDirection", "column");
-              _$setProp(_el$13, "onMouseDown", () => select());
-              _$insertNode(_el$14, _el$15);
-              _$insert(_el$14, () => selected() ? "\u25CB" : "\u25CF", _el$15);
-              _$insert(_el$13, _$createComponent(Show, {
-                get when() {
-                  return selected();
-                },
-                get children() {
-                  var _el$16 = _$createElement("text");
-                  _$insertNode(_el$16, _$createTextNode(`fallbacks enabled`));
-                  _$effect((_$p) => _$setProp(_el$16, "fg", theme().text.muted, _$p));
-                  return _el$16;
-                }
-              }), null);
-              _$effect((_$p) => _$setProp(_el$14, "fg", selected() ? theme().text.base : theme().text.feedback.success.base, _$p));
-              return _el$13;
+              var _el$33 = _$createElement("box"), _el$34 = _$createElement("text"), _el$36 = _$createElement("text"), _el$37 = _$createTextNode(` \u25BE`);
+              _$insertNode(_el$33, _el$34);
+              _$insertNode(_el$33, _el$36);
+              _$setProp(_el$33, "flexDirection", "row");
+              _$setProp(_el$33, "gap", 1);
+              _$setProp(_el$33, "onMouseDown", () => setSort((value) => ({
+                ...value,
+                field: nextProviderSortField(value.field)
+              })));
+              _$insertNode(_el$34, _$createTextNode(`Sort by:`));
+              _$insertNode(_el$36, _el$37);
+              _$insert(_el$36, () => providerSortFieldLabel(sort().field), _el$37);
+              _$effect((_p$) => {
+                var _v$8 = theme().text.muted, _v$9 = theme().text.action.primary.base;
+                _v$8 !== _p$.e && (_p$.e = _$setProp(_el$34, "fg", _v$8, _p$.e));
+                _v$9 !== _p$.t && (_p$.t = _$setProp(_el$36, "fg", _v$9, _p$.t));
+                return _p$;
+              }, {
+                e: void 0,
+                t: void 0
+              });
+              return _el$33;
+            })(), (() => {
+              var _el$38 = _$createElement("box"), _el$39 = _$createElement("text"), _el$41 = _$createElement("text"), _el$42 = _$createTextNode(` \u25BE`);
+              _$insertNode(_el$38, _el$39);
+              _$insertNode(_el$38, _el$41);
+              _$setProp(_el$38, "flexDirection", "row");
+              _$setProp(_el$38, "gap", 1);
+              _$setProp(_el$38, "onMouseDown", () => setSort((value) => nextProviderSortDirection(value)));
+              _$insertNode(_el$39, _$createTextNode(`Order:`));
+              _$insertNode(_el$41, _el$42);
+              _$insert(_el$41, () => providerSortDirectionLabel(sort()), _el$42);
+              _$effect((_p$) => {
+                var _v$0 = theme().text.muted, _v$1 = theme().text.action.primary.base;
+                _v$0 !== _p$.e && (_p$.e = _$setProp(_el$39, "fg", _v$0, _p$.e));
+                _v$1 !== _p$.t && (_p$.t = _$setProp(_el$41, "fg", _v$1, _p$.t));
+                return _p$;
+              }, {
+                e: void 0,
+                t: void 0
+              });
+              return _el$38;
             })(), _$createComponent(Show, {
               get when() {
                 return loading();
               },
               get children() {
-                var _el$18 = _$createElement("text");
-                _$insertNode(_el$18, _$createTextNode(`Loading live metrics\u2026`));
-                _$effect((_$p) => _$setProp(_el$18, "fg", theme().text.muted, _$p));
-                return _el$18;
+                var _el$43 = _$createElement("text");
+                _$insertNode(_el$43, _$createTextNode(`Loading live metrics\u2026`));
+                _$effect((_$p) => _$setProp(_el$43, "fg", theme().text.muted, _$p));
+                return _el$43;
               }
             }), _$createComponent(Show, {
               get when() {
                 return error();
               },
               get children() {
-                var _el$20 = _$createElement("text");
-                _$insert(_el$20, error);
-                _$effect((_$p) => _$setProp(_el$20, "fg", theme().text.feedback.error.base, _$p));
-                return _el$20;
+                var _el$45 = _$createElement("text");
+                _$insert(_el$45, error);
+                _$effect((_$p) => _$setProp(_el$45, "fg", theme().text.feedback.error.base, _$p));
+                return _el$45;
               }
             }), _$createComponent(Show, {
               get when() {
                 return _$memo(() => !!(!loading() && !error()))() && providers().length === 0;
               },
               get children() {
-                var _el$21 = _$createElement("text");
-                _$insertNode(_el$21, _$createTextNode(`No providers reported.`));
-                _$effect((_$p) => _$setProp(_el$21, "fg", theme().text.muted, _$p));
-                return _el$21;
+                var _el$46 = _$createElement("text");
+                _$insertNode(_el$46, _$createTextNode(`No providers reported.`));
+                _$effect((_$p) => _$setProp(_el$46, "fg", theme().text.muted, _$p));
+                return _el$46;
               }
             }), _$createComponent(For, {
               get each() {
@@ -556,57 +909,57 @@ function ProviderPanel(props) {
                   return extreme === "cheapest" ? theme().text.feedback.success.base : extreme === "most-expensive" ? theme().text.feedback.error.base : theme().text.base;
                 };
                 return (() => {
-                  var _el$27 = _$createElement("box"), _el$28 = _$createElement("text"), _el$29 = _$createTextNode(` `), _el$30 = _$createElement("box"), _el$31 = _$createElement("box"), _el$32 = _$createElement("text"), _el$34 = _$createElement("text"), _el$35 = _$createElement("text"), _el$37 = _$createElement("text"), _el$38 = _$createElement("text"), _el$40 = _$createElement("box"), _el$41 = _$createElement("text"), _el$43 = _$createElement("text"), _el$44 = _$createElement("text"), _el$46 = _$createElement("text");
-                  _$insertNode(_el$27, _el$28);
-                  _$insertNode(_el$27, _el$30);
-                  _$setProp(_el$27, "flexDirection", "column");
-                  _$setProp(_el$27, "paddingTop", 1);
-                  _$setProp(_el$27, "onMouseDown", () => select(provider));
-                  _$insertNode(_el$28, _el$29);
-                  _$setProp(_el$28, "wrapMode", "none");
-                  _$insert(_el$28, () => active() ? "\u25CF" : "\u25CB", _el$29);
-                  _$insert(_el$28, () => provider.name, null);
-                  _$insert(_el$28, (() => {
+                  var _el$52 = _$createElement("box"), _el$53 = _$createElement("text"), _el$54 = _$createTextNode(` `), _el$55 = _$createElement("box"), _el$56 = _$createElement("box"), _el$57 = _$createElement("text"), _el$59 = _$createElement("text"), _el$60 = _$createElement("text"), _el$62 = _$createElement("text"), _el$63 = _$createElement("text"), _el$65 = _$createElement("box"), _el$66 = _$createElement("text"), _el$68 = _$createElement("text"), _el$69 = _$createElement("text"), _el$71 = _$createElement("text");
+                  _$insertNode(_el$52, _el$53);
+                  _$insertNode(_el$52, _el$55);
+                  _$setProp(_el$52, "flexDirection", "column");
+                  _$setProp(_el$52, "paddingTop", 1);
+                  _$setProp(_el$52, "onMouseDown", () => select(provider));
+                  _$insertNode(_el$53, _el$54);
+                  _$setProp(_el$53, "wrapMode", "none");
+                  _$insert(_el$53, () => active() ? "\u25CF" : "\u25CB", _el$54);
+                  _$insert(_el$53, () => providerLabel(provider), null);
+                  _$insert(_el$53, (() => {
                     var _c$ = _$memo(() => provider.variantCount > 1);
                     return () => _c$() ? ` +${provider.variantCount - 1}` : "";
                   })(), null);
-                  _$insertNode(_el$30, _el$31);
-                  _$insertNode(_el$30, _el$40);
-                  _$insertNode(_el$30, _el$46);
-                  _$setProp(_el$30, "flexDirection", "column");
-                  _$setProp(_el$30, "paddingLeft", 2);
-                  _$insertNode(_el$31, _el$32);
-                  _$insertNode(_el$31, _el$34);
-                  _$insertNode(_el$31, _el$35);
-                  _$insertNode(_el$31, _el$37);
-                  _$insertNode(_el$31, _el$38);
-                  _$setProp(_el$31, "flexDirection", "row");
-                  _$insertNode(_el$32, _$createTextNode(`In `));
-                  _$insert(_el$34, () => formatPrice(provider.promptPrice));
-                  _$insertNode(_el$35, _$createTextNode(` \xB7 Out `));
-                  _$insert(_el$37, () => formatPrice(provider.completionPrice));
-                  _$insertNode(_el$38, _$createTextNode(` /M`));
-                  _$insertNode(_el$40, _el$41);
-                  _$insertNode(_el$40, _el$43);
-                  _$insertNode(_el$40, _el$44);
-                  _$setProp(_el$40, "flexDirection", "row");
-                  _$insertNode(_el$41, _$createTextNode(`Cache read `));
-                  _$insert(_el$43, () => formatPrice(provider.cacheReadPrice));
-                  _$insertNode(_el$44, _$createTextNode(` /M`));
-                  _$setProp(_el$46, "wrapMode", "none");
-                  _$insert(_el$46, () => metricsLine(provider));
+                  _$insertNode(_el$55, _el$56);
+                  _$insertNode(_el$55, _el$65);
+                  _$insertNode(_el$55, _el$71);
+                  _$setProp(_el$55, "flexDirection", "column");
+                  _$setProp(_el$55, "paddingLeft", 2);
+                  _$insertNode(_el$56, _el$57);
+                  _$insertNode(_el$56, _el$59);
+                  _$insertNode(_el$56, _el$60);
+                  _$insertNode(_el$56, _el$62);
+                  _$insertNode(_el$56, _el$63);
+                  _$setProp(_el$56, "flexDirection", "row");
+                  _$insertNode(_el$57, _$createTextNode(`In `));
+                  _$insert(_el$59, () => formatPrice(provider.promptPrice));
+                  _$insertNode(_el$60, _$createTextNode(` \xB7 Out `));
+                  _$insert(_el$62, () => formatPrice(provider.completionPrice));
+                  _$insertNode(_el$63, _$createTextNode(` /M`));
+                  _$insertNode(_el$65, _el$66);
+                  _$insertNode(_el$65, _el$68);
+                  _$insertNode(_el$65, _el$69);
+                  _$setProp(_el$65, "flexDirection", "row");
+                  _$insertNode(_el$66, _$createTextNode(`Cache read `));
+                  _$insert(_el$68, () => formatPrice(provider.cacheReadPrice));
+                  _$insertNode(_el$69, _$createTextNode(` /M`));
+                  _$setProp(_el$71, "wrapMode", "none");
+                  _$insert(_el$71, () => metricsLine(provider));
                   _$effect((_p$) => {
-                    var _v$6 = active() ? theme().text.feedback.success.base : provider.status !== void 0 && provider.status !== 0 ? theme().text.feedback.error.base : theme().text.base, _v$7 = theme().text.base, _v$8 = color("promptPrice"), _v$9 = theme().text.base, _v$0 = color("completionPrice"), _v$1 = theme().text.base, _v$10 = theme().text.base, _v$11 = color("cacheReadPrice"), _v$12 = theme().text.base, _v$13 = theme().text.muted;
-                    _v$6 !== _p$.e && (_p$.e = _$setProp(_el$28, "fg", _v$6, _p$.e));
-                    _v$7 !== _p$.t && (_p$.t = _$setProp(_el$32, "fg", _v$7, _p$.t));
-                    _v$8 !== _p$.a && (_p$.a = _$setProp(_el$34, "fg", _v$8, _p$.a));
-                    _v$9 !== _p$.o && (_p$.o = _$setProp(_el$35, "fg", _v$9, _p$.o));
-                    _v$0 !== _p$.i && (_p$.i = _$setProp(_el$37, "fg", _v$0, _p$.i));
-                    _v$1 !== _p$.n && (_p$.n = _$setProp(_el$38, "fg", _v$1, _p$.n));
-                    _v$10 !== _p$.s && (_p$.s = _$setProp(_el$41, "fg", _v$10, _p$.s));
-                    _v$11 !== _p$.h && (_p$.h = _$setProp(_el$43, "fg", _v$11, _p$.h));
-                    _v$12 !== _p$.r && (_p$.r = _$setProp(_el$44, "fg", _v$12, _p$.r));
-                    _v$13 !== _p$.d && (_p$.d = _$setProp(_el$46, "fg", _v$13, _p$.d));
+                    var _v$13 = active() ? theme().text.feedback.success.base : provider.status !== void 0 && provider.status !== 0 ? theme().text.feedback.error.base : theme().text.base, _v$14 = theme().text.base, _v$15 = color("promptPrice"), _v$16 = theme().text.base, _v$17 = color("completionPrice"), _v$18 = theme().text.base, _v$19 = theme().text.base, _v$20 = color("cacheReadPrice"), _v$21 = theme().text.base, _v$22 = theme().text.muted;
+                    _v$13 !== _p$.e && (_p$.e = _$setProp(_el$53, "fg", _v$13, _p$.e));
+                    _v$14 !== _p$.t && (_p$.t = _$setProp(_el$57, "fg", _v$14, _p$.t));
+                    _v$15 !== _p$.a && (_p$.a = _$setProp(_el$59, "fg", _v$15, _p$.a));
+                    _v$16 !== _p$.o && (_p$.o = _$setProp(_el$60, "fg", _v$16, _p$.o));
+                    _v$17 !== _p$.i && (_p$.i = _$setProp(_el$62, "fg", _v$17, _p$.i));
+                    _v$18 !== _p$.n && (_p$.n = _$setProp(_el$63, "fg", _v$18, _p$.n));
+                    _v$19 !== _p$.s && (_p$.s = _$setProp(_el$66, "fg", _v$19, _p$.s));
+                    _v$20 !== _p$.h && (_p$.h = _$setProp(_el$68, "fg", _v$20, _p$.h));
+                    _v$21 !== _p$.r && (_p$.r = _$setProp(_el$69, "fg", _v$21, _p$.r));
+                    _v$22 !== _p$.d && (_p$.d = _$setProp(_el$71, "fg", _v$22, _p$.d));
                     return _p$;
                   }, {
                     e: void 0,
@@ -620,7 +973,7 @@ function ProviderPanel(props) {
                     r: void 0,
                     d: void 0
                   });
-                  return _el$27;
+                  return _el$52;
                 })();
               }
             }), _$createComponent(Show, {
@@ -628,10 +981,10 @@ function ProviderPanel(props) {
                 return updatedAt();
               },
               get children() {
-                var _el$23 = _$createElement("text");
-                _$insertNode(_el$23, _$createTextNode(`30m metrics \xB7 click to pin`));
-                _$effect((_$p) => _$setProp(_el$23, "fg", theme().text.muted, _$p));
-                return _el$23;
+                var _el$48 = _$createElement("text");
+                _$insertNode(_el$48, _$createTextNode(`30m metrics \xB7 click to pin`));
+                _$effect((_$p) => _$setProp(_el$48, "fg", theme().text.muted, _$p));
+                return _el$48;
               }
             })];
           }
@@ -639,10 +992,10 @@ function ProviderPanel(props) {
       }
     }), null);
     _$effect((_p$) => {
-      var _v$3 = theme().text.base, _v$4 = theme().text.action.primary.base, _v$5 = theme().text.muted;
-      _v$3 !== _p$.e && (_p$.e = _$setProp(_el$3, "fg", _v$3, _p$.e));
-      _v$4 !== _p$.t && (_p$.t = _$setProp(_el$4, "fg", _v$4, _p$.t));
-      _v$5 !== _p$.a && (_p$.a = _$setProp(_el$7, "fg", _v$5, _p$.a));
+      var _v$10 = theme().text.base, _v$11 = theme().text.action.primary.base, _v$12 = theme().text.muted;
+      _v$10 !== _p$.e && (_p$.e = _$setProp(_el$3, "fg", _v$10, _p$.e));
+      _v$11 !== _p$.t && (_p$.t = _$setProp(_el$4, "fg", _v$11, _p$.t));
+      _v$12 !== _p$.a && (_p$.a = _$setProp(_el$7, "fg", _v$12, _p$.a));
       return _p$;
     }, {
       e: void 0,

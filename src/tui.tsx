@@ -5,11 +5,97 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "so
 import { openRouterKey } from "./credentials.ts"
 import { formatPrice, metricsLine } from "./format.ts"
 import { isOpenRouterModel, normalizeModelID, shortModelID } from "./model.ts"
-import { fetchProviders } from "./openrouter.ts"
-import { nextProviderSort, priceExtreme, priceExtremes, providerSortLabel, sortProviders } from "./providers.ts"
+import { fetchProviders, requestServiceTier } from "./openrouter.ts"
+import {
+  defaultProviderSort,
+  descendantEndpointTags,
+  nextProviderSortDirection,
+  nextProviderSortField,
+  priceExtreme,
+  priceExtremes,
+  providerLabel,
+  providerSortDirectionLabel,
+  providerSortFieldLabel,
+  sortProviders,
+} from "./providers.ts"
 import type { PriceKey, ProviderSort } from "./providers.ts"
-import { clearProvider, getSelection, mostRecentOpenRouterModel, readState, selectProvider } from "./state.ts"
-import type { ProviderInfo } from "./types.ts"
+import {
+  clearProvider,
+  getMatchMode,
+  getRoutingSettings,
+  getSelection,
+  mostRecentOpenRouterModel,
+  readState,
+  selectProvider,
+  setMatchMode,
+  setRoutingSettings,
+} from "./state.ts"
+import type { SelectionDetails } from "./state.ts"
+import type { MatchMode, ProviderInfo, RoutingSettings, RoutingVariant, ServiceTier } from "./types.ts"
+
+const serviceTierOptions: ReadonlyArray<{ value?: ServiceTier; label: string; description: string }> = [
+  { value: undefined, label: "auto", description: "Leave inherited service tier untouched" },
+  { value: "default", label: "default (standard)", description: "Use standard endpoints only" },
+  { value: "flex", label: "flex", description: "Use the lower-priority flex tier" },
+  { value: "priority", label: "priority (fast)", description: "Prefer the priority/fast tier" },
+  { value: "ultrafast", label: "ultrafast", description: "Prefer the ultrafast tier" },
+]
+
+const routingVariantOptions: ReadonlyArray<{ value?: RoutingVariant; label: string; description: string }> = [
+  { value: undefined, label: "none", description: "Leave the model's routing variant untouched" },
+  { value: "nitro", label: '":nitro" (fastest)', description: "Prioritize throughput and admit priority endpoints" },
+  { value: "floor", label: '":floor" (cheapest)', description: "Prioritize low price and admit flex endpoints" },
+  { value: "exacto", label: '":exacto" (tool-calling)', description: "Sort by tool-calling quality signals" },
+]
+
+function serviceTierOption(value?: ServiceTier) {
+  return serviceTierOptions.find((option) => option.value === value) ?? serviceTierOptions[0]
+}
+
+function routingVariantOption(value?: RoutingVariant) {
+  return routingVariantOptions.find((option) => option.value === value) ?? routingVariantOptions[0]
+}
+
+function serviceTierLabel(value?: ServiceTier): string {
+  return serviceTierOption(value).label
+}
+
+function routingVariantLabel(value?: RoutingVariant): string {
+  return routingVariantOption(value).label
+}
+
+function nextServiceTier(value?: ServiceTier): ServiceTier | undefined {
+  const index = serviceTierOptions.findIndex((option) => option.value === value)
+  return serviceTierOptions[(index + 1) % serviceTierOptions.length].value
+}
+
+function nextRoutingVariant(value?: RoutingVariant): RoutingVariant | undefined {
+  const index = routingVariantOptions.findIndex((option) => option.value === value)
+  return routingVariantOptions[(index + 1) % routingVariantOptions.length].value
+}
+
+function scopeLabel(match: MatchMode): string {
+  return match === "exact" ? "Exact endpoint" : "Endpoint + children"
+}
+
+function selectionDetails(provider: ProviderInfo, providers: ProviderInfo[], match: MatchMode): SelectionDetails {
+  return match === "exact"
+    ? {
+        match,
+        serviceTier: requestServiceTier(provider.endpointTag, provider.serviceTier),
+        ignoreTags: descendantEndpointTags(providers, provider.slug),
+      }
+    : { match }
+}
+
+function applyMatchMode(modelID: string, match: MatchMode, providers: ProviderInfo[]): void {
+  setMatchMode(modelID, match)
+  const selection = getSelection(modelID)
+  if (!selection) return
+  const provider = providers.find((item) => item.slug === selection.provider)
+  if (!provider) return
+  selectProvider(modelID, selection.provider, selection.providerName, selectionDetails(provider, providers, match))
+}
 
 function currentSessionID(ctx: Context): string | undefined {
   const route = ctx.ui.router.current()
@@ -40,11 +126,11 @@ function toast(ctx: Context, message: string, variant: "success" | "error" | "in
   ctx.ui.toast.show({ message, variant, duration: 4000 })
 }
 
-function choose(ctx: Context, modelID: string, provider?: ProviderInfo): void {
+function choose(ctx: Context, modelID: string, provider?: ProviderInfo, match: MatchMode = "exact", providers: ProviderInfo[] = []): void {
   try {
     if (provider) {
-      selectProvider(modelID, provider.slug, provider.name)
-      toast(ctx, `${shortModelID(modelID)} pinned to ${provider.name}. Fallbacks disabled.`)
+      selectProvider(modelID, provider.slug, provider.name, selectionDetails(provider, providers, match))
+      toast(ctx, `${shortModelID(modelID)} pinned to ${providerLabel(provider)}. Fallbacks disabled.`)
     } else {
       clearProvider(modelID)
       toast(ctx, `${shortModelID(modelID)} restored to automatic OpenRouter routing.`, "info")
@@ -54,7 +140,11 @@ function choose(ctx: Context, modelID: string, provider?: ProviderInfo): void {
   }
 }
 
-async function openDialog(ctx: Context, sort: ProviderSort = "name", loadedProviders?: ProviderInfo[]): Promise<void> {
+async function openDialog(
+  ctx: Context,
+  sort: ProviderSort = defaultProviderSort,
+  loadedProviders?: ProviderInfo[],
+): Promise<void> {
   const modelID = currentModel(ctx, currentSessionID(ctx))
   if (!modelID) {
     await ctx.ui.dialog.alert({
@@ -67,20 +157,51 @@ async function openDialog(ctx: Context, sort: ProviderSort = "name", loadedProvi
   try {
     const providers = loadedProviders ?? await fetchProviders(modelID, { apiKey: await openRouterKey(ctx.client, process.env) })
     const selected = getSelection(modelID)?.provider
-    type Choice = { provider?: ProviderInfo; changeSort?: boolean }
+    const routing = getRoutingSettings(modelID)
+    const match = getMatchMode(modelID)
+    type Choice = {
+      provider?: ProviderInfo
+      changeSortField?: boolean
+      changeOrder?: boolean
+      changeScope?: boolean
+      changeTier?: boolean
+      changeVariant?: boolean
+    }
     const options = [
-      {
-        title: `Sort: ${providerSortLabel(sort)}`,
-        value: { changeSort: true } as Choice,
-        description: "Click to cycle through price, latency, and TPS sorting",
-      },
       {
         title: `${selected ? "○" : "●"} Automatic routing`,
         value: {} as Choice,
         description: "Let OpenRouter choose and fail over normally",
       },
+      {
+        title: `Service tier: ${serviceTierLabel(routing.serviceTier)}`,
+        value: { changeTier: true } as Choice,
+        description: serviceTierOption(routing.serviceTier).description,
+      },
+      {
+        title: `Variant: ${routingVariantLabel(routing.variant)}`,
+        value: { changeVariant: true } as Choice,
+        description: routingVariantOption(routing.variant).description,
+      },
+      {
+        title: `Pin scope: ${scopeLabel(match)}`,
+        value: { changeScope: true } as Choice,
+        description: match === "exact"
+          ? "Route only to the selected endpoint"
+          : "Allow the selected endpoint or any descendant under its slug prefix",
+      },
+      {
+        title: `Sort by: ${providerSortFieldLabel(sort.field)}`,
+        value: { changeSortField: true } as Choice,
+        description: "Click to cycle through provider fields",
+      },
+      {
+        title: `Order: ${providerSortDirectionLabel(sort)}`,
+        value: { changeOrder: true } as Choice,
+        description: "Click to reverse the sort direction",
+      },
       ...sortProviders(providers, sort).map((provider) => ({
-        title: `${selected === provider.slug ? "●" : "○"} ${provider.name}${provider.variantCount > 1 ? ` (+${provider.variantCount - 1} variants)` : ""}`,
+        title: `${selected === provider.slug ? "●" : "○"} ${providerLabel(provider)}${provider.variantCount > 1 ? ` (+${provider.variantCount - 1})` : ""}`,
         value: { provider } as Choice,
         description: `In ${formatPrice(provider.promptPrice)} · Out ${formatPrice(provider.completionPrice)} /M · Cache read ${formatPrice(provider.cacheReadPrice)} /M`,
         footer: metricsLine(provider),
@@ -93,8 +214,22 @@ async function openDialog(ctx: Context, sort: ProviderSort = "name", loadedProvi
     })
     ctx.ui.dialog.set({ size: "xlarge" })
     const choice = await selection
-    if (choice?.changeSort) await openDialog(ctx, nextProviderSort(sort), providers)
-    else if (choice) choose(ctx, modelID, choice.provider)
+    if (choice?.changeSortField) {
+      await openDialog(ctx, { ...sort, field: nextProviderSortField(sort.field) }, providers)
+    } else if (choice?.changeOrder) {
+      await openDialog(ctx, nextProviderSortDirection(sort), providers)
+    } else if (choice?.changeScope) {
+      applyMatchMode(modelID, match === "exact" ? "prefix" : "exact", providers)
+      await openDialog(ctx, sort, providers)
+    } else if (choice?.changeTier) {
+      setRoutingSettings(modelID, { serviceTier: nextServiceTier(routing.serviceTier) ?? null })
+      await openDialog(ctx, sort, providers)
+    } else if (choice?.changeVariant) {
+      setRoutingSettings(modelID, { variant: nextRoutingVariant(routing.variant) ?? null })
+      await openDialog(ctx, sort, providers)
+    } else if (choice) {
+      choose(ctx, modelID, choice.provider, getMatchMode(modelID), providers)
+    }
   } catch (error) {
     await ctx.ui.dialog.alert({
       title: "OpenRouter Provider",
@@ -108,7 +243,7 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
   const theme = () => ctx.theme
   const [open, setOpen] = createSignal(true)
   const [providers, setProviders] = createSignal<ProviderInfo[]>([])
-  const [sort, setSort] = createSignal<ProviderSort>("name")
+  const [sort, setSort] = createSignal<ProviderSort>(defaultProviderSort)
   const [loading, setLoading] = createSignal(false)
   const [error, setError] = createSignal("")
   const [refresh, setRefresh] = createSignal(0)
@@ -125,6 +260,16 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
     refresh()
     const id = modelID()
     return id ? getSelection(id) : undefined
+  })
+  const routing = createMemo<RoutingSettings>(() => {
+    selectionVersion()
+    const id = modelID()
+    return id ? getRoutingSettings(id) : {}
+  })
+  const match = createMemo<MatchMode>(() => {
+    selectionVersion()
+    const id = modelID()
+    return id ? getMatchMode(id) : "exact"
   })
   const sortedProviders = createMemo(() => sortProviders(providers(), sort()))
   const extremes = createMemo(() => priceExtremes(providers()))
@@ -156,7 +301,28 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
   const select = (provider?: ProviderInfo) => {
     const id = modelID()
     if (!id) return
-    choose(ctx, id, provider)
+    choose(ctx, id, provider, match(), providers())
+    setSelectionVersion((value) => value + 1)
+  }
+
+  const cycleServiceTier = () => {
+    const id = modelID()
+    if (!id) return
+    setRoutingSettings(id, { serviceTier: nextServiceTier(routing().serviceTier) ?? null })
+    setSelectionVersion((value) => value + 1)
+  }
+
+  const cycleVariant = () => {
+    const id = modelID()
+    if (!id) return
+    setRoutingSettings(id, { variant: nextRoutingVariant(routing().variant) ?? null })
+    setSelectionVersion((value) => value + 1)
+  }
+
+  const cycleMatch = () => {
+    const id = modelID()
+    if (!id) return
+    applyMatchMode(id, match() === "exact" ? "prefix" : "exact", providers())
     setSelectionVersion((value) => value + 1)
   }
 
@@ -176,15 +342,47 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
       <Show when={open()}>
         <Show when={modelID()} fallback={<text fg={theme().text.muted}>Select an OpenRouter model.</text>}>
           <text fg={theme().text.muted} wrapMode="none">{shortModelID(modelID())}</text>
-          <box flexDirection="row" gap={1} onMouseDown={() => setSort((value) => nextProviderSort(value))}>
-            <text fg={theme().text.muted}>Sort:</text>
-            <text fg={theme().text.action.primary.base}>{providerSortLabel(sort())} ▾</text>
-          </box>
           <box flexDirection="column" onMouseDown={() => select()}>
             <text fg={selected() ? theme().text.base : theme().text.feedback.success.base}>{selected() ? "○" : "●"} Automatic routing</text>
-            <Show when={selected()}>
+            <box
+              flexDirection="row"
+              gap={1}
+              onMouseDown={(event) => {
+                event.stopPropagation()
+                cycleServiceTier()
+              }}
+            >
+              <text fg={theme().text.muted}>Service tier:</text>
+              <text fg={theme().text.action.primary.base}>{serviceTierLabel(routing().serviceTier)} ▾</text>
+            </box>
+            <box
+              flexDirection="row"
+              gap={1}
+              onMouseDown={(event) => {
+                event.stopPropagation()
+                cycleVariant()
+              }}
+            >
+              <text fg={theme().text.muted}>Variant:</text>
+              <text fg={theme().text.action.primary.base}>{routingVariantLabel(routing().variant)} ▾</text>
+            </box>
+            <Show when={!selected()}>
               <text fg={theme().text.muted}>fallbacks enabled</text>
             </Show>
+          </box>
+          <text> </text>
+          <text fg={theme().text.action.primary.base}>Endpoints ({sortedProviders().length}): </text>
+          <box flexDirection="row" gap={1} onMouseDown={cycleMatch}>
+            <text fg={theme().text.muted}>Pin scope:</text>
+            <text fg={theme().text.action.primary.base}>{scopeLabel(match())} ▾</text>
+          </box>
+          <box flexDirection="row" gap={1} onMouseDown={() => setSort((value) => ({ ...value, field: nextProviderSortField(value.field) }))}>
+            <text fg={theme().text.muted}>Sort by:</text>
+            <text fg={theme().text.action.primary.base}>{providerSortFieldLabel(sort().field)} ▾</text>
+          </box>
+          <box flexDirection="row" gap={1} onMouseDown={() => setSort((value) => nextProviderSortDirection(value))}>
+            <text fg={theme().text.muted}>Order:</text>
+            <text fg={theme().text.action.primary.base}>{providerSortDirectionLabel(sort())} ▾</text>
           </box>
           <Show when={loading()}><text fg={theme().text.muted}>Loading live metrics…</text></Show>
           <Show when={error()}><text fg={theme().text.feedback.error.base}>{error()}</text></Show>
@@ -201,7 +399,7 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
               return (
                 <box flexDirection="column" paddingTop={1} onMouseDown={() => select(provider)}>
                   <text fg={active() ? theme().text.feedback.success.base : provider.status !== undefined && provider.status !== 0 ? theme().text.feedback.error.base : theme().text.base} wrapMode="none">
-                    {active() ? "●" : "○"} {provider.name}{provider.variantCount > 1 ? ` +${provider.variantCount - 1}` : ""}
+                    {active() ? "●" : "○"} {providerLabel(provider)}{provider.variantCount > 1 ? ` +${provider.variantCount - 1}` : ""}
                   </text>
                   <box flexDirection="column" paddingLeft={2}>
                     <box flexDirection="row">

@@ -5,8 +5,19 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "so
 import { openRouterKey } from "./credentials.ts"
 import { formatPrice, metricsLine } from "./format.ts"
 import { isOpenRouterModel, normalizeModelID, shortModelID } from "./model.ts"
-import { priceExtreme, priceExtremes, providerSortOptions, sortProviders } from "./providers.ts"
-import type { PriceKey, ProviderSort } from "./providers.ts"
+import { requestServiceTier } from "./openrouter.ts"
+import {
+  defaultProviderSort,
+  descendantEndpointTags,
+  priceExtreme,
+  priceExtremes,
+  providerLabel,
+  providerSortDirectionOptions,
+  providerSortFields,
+  providerSortFieldLabel,
+  sortProviders,
+} from "./providers.ts"
+import type { PriceKey, ProviderSort, SortField } from "./providers.ts"
 import { OpenRouterRpc } from "./rpc.ts"
 import type { ProviderInfo } from "./types.ts"
 import css from "./gui.css?inline"
@@ -42,7 +53,7 @@ function ProviderPanel(props: PanelProps & { ctx: Context; refreshIntervalMs: nu
   const rpc = () => ctx.client.rpc(OpenRouterRpc)
   const [providers, setProviders] = createSignal<ProviderInfo[]>([])
   const [selected, setSelected] = createSignal<string | null>(null)
-  const [sort, setSort] = createSignal<ProviderSort>("name")
+  const [sort, setSort] = createSignal<ProviderSort>(defaultProviderSort)
   const [loading, setLoading] = createSignal(false)
   const [saving, setSaving] = createSignal(false)
   const [error, setError] = createSignal("")
@@ -121,10 +132,17 @@ function ProviderPanel(props: PanelProps & { ctx: Context; refreshIntervalMs: nu
     setSaving(true)
     try {
       if (provider) {
-        await rpc().select({ modelID: id, provider: provider.slug, providerName: provider.name })
+        await rpc().select({
+          modelID: id,
+          provider: provider.slug,
+          providerName: provider.name,
+          match: "exact",
+          serviceTier: requestServiceTier(provider.endpointTag, provider.serviceTier),
+          ignoreTags: descendantEndpointTags(providers(), provider.slug),
+        })
         if (modelID() === id) setSelected(provider.slug)
         ctx.toast.show({
-          title: `${provider.name} selected`,
+          title: `${providerLabel(provider)} selected`,
           description: `${shortModelID(id)} will use only this provider. Fallbacks are disabled.`,
           variant: "success",
         })
@@ -162,9 +180,29 @@ function ProviderPanel(props: PanelProps & { ctx: Context; refreshIntervalMs: nu
 
       <Show when={modelID()} fallback={<p class="orp-muted">Select an OpenRouter model in the composer to compare and pin its upstream providers.</p>}>
         <div class="orp-sort-row">
-          <label class="orp-sort-label" for="orp-sort">Sort providers</label>
-          <select id="orp-sort" class="orp-sort" aria-label="Sort providers" value={sort()} onChange={(event) => setSort(event.currentTarget.value as ProviderSort)}>
-            <For each={providerSortOptions}>{(option) => <option value={option.value}>{option.label}</option>}</For>
+          <label class="orp-sort-label" for="orp-sort-field">Sort providers by</label>
+          <select
+            id="orp-sort-field"
+            class="orp-sort"
+            aria-label="Sort providers by"
+            value={sort().field}
+            onChange={(event) => setSort({ ...sort(), field: event.currentTarget.value as SortField })}
+          >
+            <For each={providerSortFields}>{(field) => <option value={field}>{providerSortFieldLabel(field)}</option>}</For>
+          </select>
+        </div>
+        <div class="orp-sort-row">
+          <label class="orp-sort-label" for="orp-sort-order">Order</label>
+          <select
+            id="orp-sort-order"
+            class="orp-sort"
+            aria-label="Sort order"
+            value={sort().direction}
+            onChange={(event) => setSort({ ...sort(), direction: event.currentTarget.value as ProviderSort["direction"] })}
+          >
+            <For each={providerSortDirectionOptions(sort().field)}>
+              {(option) => <option value={option.value}>{option.label}</option>}
+            </For>
           </select>
         </div>
         <button class="orp-choice" data-selected={selected() === null} disabled={saving()} onClick={() => void choose()}>
@@ -194,7 +232,7 @@ function ProviderPanel(props: PanelProps & { ctx: Context; refreshIntervalMs: nu
                   <span class="orp-choice-heading">
                     <span class="orp-radio" aria-hidden="true">{active() ? "●" : "○"}</span>
                     <span class="orp-provider">{provider.name}</span>
-                    <Show when={provider.variantCount > 1}><span class="orp-variants">+{provider.variantCount - 1} variants</span></Show>
+                    <Show when={provider.variantLabel}><span class="orp-variants">{provider.variantLabel}</span></Show>
                   </span>
                   <span class="orp-prices" aria-label="Prices in US dollars per million tokens">
                     <span class="orp-price"><span class="orp-price-label">Input /M</span><span class="orp-price-value" data-price-extreme={extreme("promptPrice")}>{formatPrice(provider.promptPrice)}</span></span>

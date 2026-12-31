@@ -169,7 +169,7 @@ test("Desktop rendering follows light and dark appearance changes", async () => 
       setMode(expected.mode)
       await new Promise((resolve) => setTimeout(resolve, 0))
       const panelElement = window.document.querySelector(".orp-panel")
-      const option = window.document.querySelector("#orp-sort option")
+      const option = window.document.querySelector("#orp-sort-field option")
       const cheapest = window.document.querySelector('[data-price-extreme="cheapest"]')
       const expensive = window.document.querySelector('[data-price-extreme="most-expensive"]')
       assert.ok(panelElement)

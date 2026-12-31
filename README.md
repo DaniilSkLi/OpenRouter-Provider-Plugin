@@ -7,10 +7,11 @@ An OpenCode terminal and Desktop plugin that lists the upstream providers for th
 ## Features
 
 - Native terminal sidebar and Desktop session side panel with input, output, and cache-read prices per million tokens.
+- Every routable OpenRouter endpoint, including regional, quantization, and service-tier variants such as Flex, Priority, and Ultrafast.
 - Rolling 30-minute throughput, latency, and uptime when OpenRouter supplies them; one-day uptime is used as a labelled fallback.
-- Click a provider to force subsequent requests for that model to use it.
+- Click a provider or endpoint to pin subsequent requests for that model. **Scope: Exact endpoint** pins only that endpoint (including its canonical service tier and descendant exclusions); **Scope: Endpoint + children** lets OpenRouter choose among endpoints under that slug prefix.
 - Hard routing uses `provider.order` and `provider.only` with `allow_fallbacks: false`; OpenRouter cannot silently fail over to another provider.
-- “Automatic routing” restores normal routing for the model.
+- “Automatic routing” restores normal routing for the model and exposes service-tier and routing-variant selectors (`default`, `flex`, `priority`, `ultrafast`; `:nitro`, `:floor`, `:exacto`).
 - `/openrouter` (or `/or-provider`) opens a searchable terminal provider picker.
 - Terminal and Desktop selections share the same per-model state and refresh every 60 seconds by default.
 
@@ -73,15 +74,19 @@ The package exports `./server`, `./tui`, and `./gui-experimental`; OpenCode disc
 
 The plugin reads the model currently selected in the prompt, including in new sessions. Before a new session's first message — when the host cannot name a model yet — it falls back to your most recently used OpenRouter model, which is what the new session will send with. Provider selection affects subsequent requests, including retries and continuation turns for that model.
 
-Input, output, and cache-read prices are shown separately in **USD per million tokens**. Throughput is tokens per second; latency is time to first token. Missing prices display as `—`, never as zero; unavailable metrics are omitted to reduce clutter. Region and service-tier endpoints are grouped under their routable provider slug; a `+N` suffix indicates additional variants.
+Input, output, and cache-read prices are shown separately in **USD per million tokens**. Throughput is tokens per second; latency is time to first token. Missing prices display as `—`, never as zero; unavailable metrics are omitted to reduce clutter.
 
-Use the **Sort** control in the terminal sidebar, `/openrouter` picker, or Desktop panel to order providers by name, cheapest or most expensive input/output/cache price, lowest latency, or highest throughput. In the provider list, the cheapest available price in each price column is **green** and the most expensive is **red**. Tied extremes are not highlighted; missing values remain unhighlighted and sort last.
+Each OpenRouter endpoint is listed separately, so regional, quantization, and service-tier variants appear with their own prices and metrics. A variant label follows the provider name, such as **Google AI Studio · Flex** or **Google Vertex · global · Priority**. With **Scope: Exact endpoint**, selecting a row pins its full endpoint slug, derives `service_tier` from the endpoint, and ignores descendant endpoint tags so routing stays on that row. With **Scope: Endpoint + children**, the slug is used as a prefix and inherited service-tier/sorting settings are left untouched. Changing Scope while an endpoint is selected re-saves that selection with the new scope.
+
+Under **Automatic routing**, the terminal sidebar and `/openrouter` picker also let you choose a canonical service tier and a routing variant. Selecting a tier overrides an inherited `service_tier`; selecting `auto` leaves inherited tiers untouched. Selecting a variant rewrites `:nitro`, `:floor`, or `:exacto` while preserving catalog suffixes such as `:free`; `none` leaves the model ID untouched. These selectors apply only while Automatic routing is active.
+
+Use the **Sort by** and **Order** controls in the terminal sidebar, `/openrouter` picker, or Desktop panel to order providers by name, input/output/cache price, latency, or throughput and reverse the direction. In the provider list, the cheapest available price in each price column is **green** and the most expensive is **red**. Tied extremes are not highlighted; missing values remain unhighlighted and sort last.
 
 ## Credentials and privacy
 
 Pricing and uptime are available from OpenRouter's public endpoints API. OpenRouter currently requires an API key for throughput and latency. The plugin uses the active OpenRouter credential loaded by OpenCode (or `OPENROUTER_API_KEY` in the terminal) only as the Authorization header for the endpoints request. Desktop passes the key transiently to its server RPC for the same lookup. It never writes the key to its state file or displays it.
 
-Only model IDs, provider selections, and recent session model mappings are stored in `openrouter-provider.json` under OpenCode's configuration directory.
+Only model IDs, provider selections, automatic-routing settings, endpoint scope preferences, and recent session model mappings are stored in `openrouter-provider.json` under OpenCode's configuration directory.
 
 ## Configuration
 

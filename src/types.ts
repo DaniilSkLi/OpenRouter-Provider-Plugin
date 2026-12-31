@@ -30,6 +30,9 @@ export interface ProviderInfo {
   slug: string
   name: string
   endpointTag: string
+  providerSlug?: string
+  variantLabel?: string
+  serviceTier?: string | null
   variantCount: number
   status?: number
   quantization?: string | null
@@ -42,11 +45,23 @@ export interface ProviderInfo {
   throughput?: number | null
 }
 
+export type MatchMode = "exact" | "prefix"
+export type ServiceTier = "default" | "flex" | "priority" | "ultrafast"
+export type RoutingVariant = "nitro" | "floor" | "exacto"
+
+export interface RoutingSettings {
+  serviceTier?: ServiceTier
+  variant?: RoutingVariant
+}
+
 export interface ProviderSelection {
   modelID: string
   provider: string
   providerName: string
   selectedAt: number
+  match?: MatchMode
+  serviceTier?: ServiceTier
+  ignoreTags?: string[]
 }
 
 export interface SessionModel {
@@ -59,4 +74,6 @@ export interface SharedState {
   version: 1
   selections: Record<string, ProviderSelection>
   sessions: Record<string, SessionModel>
+  routing: Record<string, RoutingSettings>
+  matches: Record<string, MatchMode>
 }

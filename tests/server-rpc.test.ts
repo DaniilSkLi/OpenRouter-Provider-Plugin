@@ -47,6 +47,18 @@ test("Desktop RPC lists, selects, and clears providers using shared state", asyn
     const selected = await handlers.providers({ modelID: "liquid/lfm:free" })
     assert.equal(selected.selected, "liquid")
 
+    await handlers.select({
+      modelID: "liquid/lfm:free",
+      provider: "other/default",
+      providerName: "Other",
+      match: "exact",
+      serviceTier: "default",
+      ignoreTags: ["other/default/flex"],
+    })
+    assert.equal(getSelection("liquid/lfm:free", path)?.match, "exact")
+    assert.equal(getSelection("liquid/lfm:free", path)?.serviceTier, "default")
+    assert.deepEqual(getSelection("liquid/lfm:free", path)?.ignoreTags, ["other/default/flex"])
+
     assert.deepEqual(await handlers.clear({ modelID: "liquid/lfm:free" }), { selected: null })
     assert.equal(getSelection("liquid/lfm:free", path), undefined)
     await cleanup?.()

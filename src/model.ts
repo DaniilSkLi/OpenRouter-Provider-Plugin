@@ -1,11 +1,24 @@
-const ROUTING_SUFFIXES = /:(?:nitro|floor|exacto)$/i
+const ROUTING_VARIANTS = new Set(["nitro", "floor", "exacto", "online"])
+
+export type ModelRoutingVariant = "nitro" | "floor" | "exacto"
+
+/** Remove routing suffixes while preserving catalog suffixes such as `:free` or `:batch`. */
+export function stripRoutingVariants(value: string): string {
+  const [base, ...suffixes] = value.trim().split(":")
+  return [base, ...suffixes.filter((suffix) => !ROUTING_VARIANTS.has(suffix.toLowerCase()))].join(":")
+}
 
 /** Return the canonical OpenRouter model ID used by the endpoints API and state file. */
 export function normalizeModelID(value: string): string {
   let id = value.trim()
   if (id.toLowerCase().startsWith("openrouter/")) id = id.slice("openrouter/".length)
   if (id.startsWith("~")) id = id.slice(1)
-  return id.replace(ROUTING_SUFFIXES, "")
+  return stripRoutingVariants(id)
+}
+
+/** Replace routing suffixes with one selected routing variant. */
+export function modelWithRoutingVariant(modelID: string, variant: ModelRoutingVariant): string {
+  return `${stripRoutingVariants(modelID)}:${variant}`
 }
 
 export function isOpenRouterModel(providerID: string, modelID: string): boolean {

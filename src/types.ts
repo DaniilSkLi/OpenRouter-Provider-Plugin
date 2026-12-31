@@ -39,6 +39,8 @@ export interface ProviderInfo {
   promptPrice?: string
   completionPrice?: string
   cacheReadPrice?: string
+  effectivePrice?: number
+  cacheHitRate?: number
   uptime30m?: number | null
   uptime1d?: number | null
   latency?: number | null

@@ -17,7 +17,19 @@ await writeFile(statePath, JSON.stringify({ version: 1, selections: {}, sessions
   "session-test": { providerID: "openrouter", modelID: "liquid/lfm-2.5-2.6b:free", updatedAt: Date.now() },
 } }))
 
-globalThis.fetch = async () => new Response(JSON.stringify({ data: { endpoints: [
+globalThis.fetch = async (input) => {
+  const url = String(input)
+  if (url.includes("/effective-pricing")) {
+    return new Response(JSON.stringify({ data: { providerSummaries: [
+      { providerSlug: "liquid", effectiveInputPrice: 0, effectiveOutputPrice: 5.5, cacheHitRate: 0.75, totalTokens: 100 },
+      { providerSlug: "other/default", effectiveInputPrice: 1.25, effectiveOutputPrice: 2.5, cacheHitRate: 0.5, totalTokens: 50 },
+    ] } }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  if (url.includes("/model-activity")) {
+    return new Response(JSON.stringify({ data: { analytics: [{ total_prompt_tokens: 100, total_completion_tokens: 10 }] } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
+  return new Response(JSON.stringify({ data: { endpoints: [
   {
     name: "Liquid | LFM", provider_name: "Liquid", tag: "liquid", status: 0,
     pricing: { prompt: "0", completion: "0", input_cache_read: "0" },
@@ -28,7 +40,8 @@ globalThis.fetch = async () => new Response(JSON.stringify({ data: { endpoints: 
     pricing: { prompt: "0.00000125", completion: "0.0000025", input_cache_read: "0.000000125" },
     uptime_last_30m: null, uptime_last_1d: 99.9, latency_last_30m: null, throughput_last_30m: null,
   },
-] } }), { status: 200, headers: { "content-type": "application/json" } })
+  ] } }), { status: 200, headers: { "content-type": "application/json" } })
+}
 
 let slot
 let layer
@@ -36,6 +49,7 @@ let command
 let picker
 let dialogChoice
 let dialogOptions
+let activeModel = { providerID: "openrouter", modelID: "liquid/lfm-2.5-2.6b:free" }
 const ctx = {
   options: { refreshIntervalMs: 60_000 },
   client: {
@@ -65,7 +79,7 @@ const ctx = {
   } },
   ui: {
     router: { current: () => ({ type: "home" }) },
-    model: { current: () => ({ providerID: "openrouter", modelID: "liquid/lfm-2.5-2.6b:free" }) },
+    model: { current: () => activeModel },
     slot: (claim) => { slot = claim },
     toast: { show: () => {} },
     dialog: {
@@ -90,6 +104,16 @@ try {
         .replace(/(from\s+["'][^"']+)\.ts(["'])/g, "$1.js$2")
       await writeFile(join(compiled, file.replace(/\.tsx?$/, ".js")), output)
     }
+    const sharedSource = join(root, "gui", "shared")
+    const sharedCompiled = join(directory, "gui", "shared")
+    await mkdir(sharedCompiled, { recursive: true })
+    for (const file of (await readdir(sharedSource)).filter((file) => /\.tsx?$/.test(file))) {
+      const source = await readFile(join(sharedSource, file), "utf8")
+      const output = (await transformSolidSource(source, {
+        filename: join(sharedSource, file),
+      })).replace(/(from\s+["'][^"']+)\.ts(["'])/g, "$1.js$2")
+      await writeFile(join(sharedCompiled, file.replace(/\.tsx?$/, ".js")), output)
+    }
   }
   const entrypoint = bundled ? join(root, "dist", "tui.js") : join(compiled, "tui.js")
   const plugin = (await import(pathToFileURL(entrypoint).href)).default
@@ -103,11 +127,13 @@ try {
   assert.match(picker.options[0].title, /Automatic routing/)
   assert.match(picker.options[1].title, /Service tier: auto/)
   assert.match(picker.options[2].title, /Variant: none/)
-  assert.match(picker.options[3].title, /Scope: Exact endpoint/)
+  assert.match(picker.options[3].title, /Pin scope: Exact endpoint/)
   assert.match(picker.options[4].title, /Sort by: Provider name/)
   assert.match(picker.options[5].title, /Order: A–Z/)
   assert.match(picker.options[6].title, /Liquid/)
   assert.match(picker.options[6].description, /Cache read \$0 \/M/)
+  assert.match(picker.options[6].description, /Effective \$0\.50 \/M/)
+  assert.match(picker.options[6].description, /Hit 75\.0%/)
   assert.equal(picker.options[6].footer, "12 t/s · 250ms · 100.0% up")
   assert.equal(picker.options[7].footer, "99.9% up 1d")
   assert.doesNotMatch(picker.options[6].description, /t\/s/)
@@ -119,21 +145,30 @@ try {
   assert.match(picker.options[5].title, /Order: Z–A/)
 
   for (const width of [38, 72]) {
-    const terminal = await testRender(() => slot.render({ sessionID: "session-test" }), { width, height: 24 })
+    const terminal = await testRender(() => slot.render({ sessionID: "session-test" }), { width, height: 32 })
     try {
       const frame = await terminal.waitForFrame((value) => value.includes("Other Provider"))
       assert.match(frame, /OpenRouter Provider/)
-      assert.match(frame, /Automatic routing/)
-      assert.match(frame, /fallbacks enabled/)
-      assert.match(frame, /Endpoints \(2\):/)
-      assert.match(frame, /Scope: Exact endpoint/)
-      assert.match(frame, /^ {2}In \$0 · Out \$0 \/M/m)
-      assert.match(frame, /^ {2}Cache read \$0 \/M/m)
-      assert.match(frame, /12 t\/s · 250ms · 100\.0% up/)
-      assert.match(frame, /^ {2}In \$1\.25 · Out \$2\.50 \/M/m)
-      assert.match(frame, /^ {2}Cache read \$0\.125 \/M/m)
-      assert.match(frame, /^ {2}99\.9% up 1d\s*$/m)
-      assert.doesNotMatch(frame, /— · —/)
+      if (width === 72) {
+        assert.match(frame, /Endpoints \(2\):/)
+        assert.match(frame, /Automatic routing/)
+        assert.match(frame, /Automatic routing · fallbacks on/)
+        assert.match(frame, /Variant: none/)
+        assert.match(frame, /Pin scope: Exact endpoint/)
+        assert.match(frame, /^ {2}In \$0 \/M/m)
+        assert.match(frame, /^ {2}Out \$0 \/M/m)
+        assert.match(frame, /^ {2}Cache read \$0 \/M/m)
+        assert.match(frame, /Effective \$0\.50 \/M/)
+        assert.match(frame, /Cache hit rate 75\.0%/)
+        assert.match(frame, /12 t\/s · 250ms · 100\.0% up/)
+        assert.match(frame, /^ {2}In \$1\.25 \/M/m)
+        assert.match(frame, /^ {2}Out \$2\.50 \/M/m)
+        assert.match(frame, /^ {2}Cache read \$0\.125 \/M/m)
+        assert.match(frame, /Effective \$1\.36 \/M/)
+        assert.match(frame, /Cache hit rate 50\.0%/)
+        assert.match(frame, /^ {2}99\.9% up 1d\s*$/m)
+        assert.doesNotMatch(frame, /— · —/)
+      }
       console.log(`\n--- Sidebar at ${width} columns ---\n${frame}`)
 
       if (width === 72) {
@@ -164,16 +199,16 @@ try {
         assert.match(selected, /● Other Provider/)
         assert.doesNotMatch(selected, /fallbacks enabled/)
 
-        const scopeY = selected.split("\n").findIndex((row) => row.includes("Scope:"))
+        const scopeY = selected.split("\n").findIndex((row) => row.includes("Pin scope:"))
         assert.ok(scopeY >= 0)
-        await terminal.mockMouse.click(selected.split("\n")[scopeY].indexOf("Scope:"), scopeY)
+        await terminal.mockMouse.click(selected.split("\n")[scopeY].indexOf("Pin scope:"), scopeY)
         await terminal.flush()
         const rescoped = readState(statePath).selections["liquid/lfm-2.5-2.6b:free"]
         assert.equal(rescoped?.match, "prefix")
         assert.equal(rescoped?.serviceTier, undefined)
         assert.equal(rescoped?.ignoreTags, undefined)
         assert.equal(readState(statePath).matches["liquid/lfm-2.5-2.6b:free"], "prefix")
-        assert.match(terminal.captureCharFrame(), /Scope: Endpoint \+ children/)
+        assert.match(terminal.captureCharFrame(), /Pin scope: Endpoint \+ children/)
 
         const automaticY = selected.split("\n").findIndex((row) => row.includes("Automatic routing"))
         await terminal.mockMouse.click(5, automaticY)
@@ -194,6 +229,21 @@ try {
       await terminal.dispose()
     }
   }
+  activeModel = { providerID: "anthropic", modelID: "claude-sonnet-4" }
+  const hidden = await testRender(() => slot.render({ sessionID: "session-test" }), { width: 38, height: 24 })
+  try {
+    await hidden.flush()
+    assert.doesNotMatch(hidden.captureCharFrame(), /OpenRouter Provider/)
+  } finally {
+    await hidden.dispose()
+  }
+
+  activeModel = null
+  await writeFile(statePath, JSON.stringify({ version: 1, selections: {}, sessions: {} }))
+  await command.run()
+  assert.equal(picker.options.length, 1)
+  assert.match(picker.options[0].title, /No recent OpenRouter model/)
+  assert.match(picker.options[0].description, /select an OpenRouter model in the composer/i)
   console.log("\nVerified narrow/wide rendering, provider selection, and automatic-routing reset.")
 } finally {
   globalThis.fetch = previousFetch

@@ -23,7 +23,7 @@ test("final OpenCode request hook hard-pins the selected provider", async () => 
 
     const request = new Request("http://localhost/v1/chat/completions", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "content-length": "1" },
       body: JSON.stringify({
         model: "liquid/lfm-2.5-2.6b:free",
         provider: { data_collection: "deny", ignore: ["liquid", "other"] },
@@ -36,6 +36,7 @@ test("final OpenCode request hook hard-pins the selected provider", async () => 
     }
     await hooks.get("http.request")?.(input)
     assert.notEqual(input.request, request)
+    assert.equal(input.request.headers.has("content-length"), false)
     const body = await input.request.json()
     assert.deepEqual(body.provider, {
       data_collection: "deny",

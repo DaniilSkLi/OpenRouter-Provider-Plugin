@@ -1,6 +1,6 @@
 import type { ProviderInfo } from "./types.ts"
 
-export type SortField = "name" | "input" | "output" | "cache" | "latency" | "throughput"
+export type SortField = "name" | "input" | "output" | "cache" | "effective" | "hit" | "latency" | "throughput"
 export type SortDirection = "asc" | "desc"
 
 export interface ProviderSort {
@@ -10,7 +10,7 @@ export interface ProviderSort {
 
 export const defaultProviderSort: ProviderSort = { field: "name", direction: "asc" }
 
-export type PriceKey = "promptPrice" | "completionPrice" | "cacheReadPrice"
+export type PriceKey = "promptPrice" | "completionPrice" | "cacheReadPrice" | "effectivePrice" | "cacheHitRate"
 export type PriceExtreme = "cheapest" | "most-expensive" | undefined
 
 /** Display name including the endpoint's region, variant, or service tier. */
@@ -29,6 +29,8 @@ export const providerSortFields: ReadonlyArray<SortField> = [
   "input",
   "output",
   "cache",
+  "effective",
+  "hit",
   "latency",
   "throughput",
 ]
@@ -38,6 +40,8 @@ const sortFieldLabels: Record<SortField, string> = {
   input: "Input price",
   output: "Output price",
   cache: "Cache read",
+  effective: "Effective price",
+  hit: "Cache hit rate",
   latency: "Latency",
   throughput: "Throughput",
 }
@@ -49,6 +53,10 @@ export function providerSortFieldLabel(field: SortField): string {
 export function nextProviderSortField(field: SortField): SortField {
   const index = providerSortFields.indexOf(field)
   return providerSortFields[(index + 1 + providerSortFields.length) % providerSortFields.length]
+}
+
+export function defaultSortDirection(field: SortField): SortDirection {
+  return field === "hit" || field === "throughput" ? "desc" : "asc"
 }
 
 export interface SortDirectionOption {
@@ -82,6 +90,8 @@ const sortKeys: Record<Exclude<SortField, "name">, keyof ProviderInfo> = {
   input: "promptPrice",
   output: "completionPrice",
   cache: "cacheReadPrice",
+  effective: "effectivePrice",
+  hit: "cacheHitRate",
   latency: "latency",
   throughput: "throughput",
 }
@@ -111,7 +121,13 @@ export function sortProviders(providers: ProviderInfo[], sort: ProviderSort = de
 export type PriceExtremes = Record<PriceKey, { min?: number; max?: number }>
 
 export function priceExtremes(providers: ProviderInfo[]): PriceExtremes {
-  const result: PriceExtremes = { promptPrice: {}, completionPrice: {}, cacheReadPrice: {} }
+  const result: PriceExtremes = {
+    promptPrice: {},
+    completionPrice: {},
+    cacheReadPrice: {},
+    effectivePrice: {},
+    cacheHitRate: {},
+  }
   for (const key of Object.keys(result) as PriceKey[]) {
     const values = providers.map((provider) => numeric(provider[key])).filter((value): value is number => value !== undefined)
     if (values.length === 0) continue
@@ -120,11 +136,16 @@ export function priceExtremes(providers: ProviderInfo[]): PriceExtremes {
   return result
 }
 
-export function priceExtreme(provider: ProviderInfo, key: PriceKey, extremes: PriceExtremes): PriceExtreme {
+export function priceExtreme(
+  provider: ProviderInfo,
+  key: PriceKey,
+  extremes: PriceExtremes,
+  higherIsBetter = false,
+): PriceExtreme {
   const value = numeric(provider[key])
   const { min, max } = extremes[key]
   if (value === undefined || min === undefined || max === undefined || min === max) return undefined
-  if (value === min) return "cheapest"
-  if (value === max) return "most-expensive"
+  if (value === min) return higherIsBetter ? "most-expensive" : "cheapest"
+  if (value === max) return higherIsBetter ? "cheapest" : "most-expensive"
   return undefined
 }

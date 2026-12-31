@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  defaultSortDirection,
   defaultProviderSort,
   descendantEndpointTags,
   nextProviderSortDirection,
@@ -67,10 +68,28 @@ test("sorts by every price and performance option in both directions", () => {
 
 test("keeps missing values last in both sort directions", () => {
   const items = [provider("Missing"), ...providers]
-  for (const field of ["input", "latency", "throughput"] as const) {
+  for (const field of ["input", "effective", "hit", "latency", "throughput"] as const) {
     assert.equal(sortProviders(items, { field, direction: "asc" }).at(-1)?.name, "Missing")
     assert.equal(sortProviders(items, { field, direction: "desc" }).at(-1)?.name, "Missing")
   }
+})
+
+test("sorts effective price low-first and cache hit rate high-first, with reverse direction", () => {
+  const items = [
+    provider("A", { effectivePrice: 3, cacheHitRate: 0.2 }),
+    provider("B", { effectivePrice: 1, cacheHitRate: 0.9 }),
+    provider("C", { effectivePrice: 2, cacheHitRate: 0.5 }),
+  ]
+  assert.equal(defaultSortDirection("effective"), "asc")
+  assert.equal(defaultSortDirection("hit"), "desc")
+  assert.deepEqual(sortProviders(items, { field: "effective", direction: "asc" }).map((item) => item.name), ["B", "C", "A"])
+  assert.deepEqual(sortProviders(items, { field: "effective", direction: "desc" }).map((item) => item.name), ["A", "C", "B"])
+  assert.deepEqual(sortProviders(items, { field: "hit", direction: "desc" }).map((item) => item.name), ["B", "C", "A"])
+  assert.deepEqual(sortProviders(items, { field: "hit", direction: "asc" }).map((item) => item.name), ["A", "C", "B"])
+
+  const extremes = priceExtremes(items)
+  assert.equal(priceExtreme(items[1], "cacheHitRate", extremes, true), "cheapest")
+  assert.equal(priceExtreme(items[0], "cacheHitRate", extremes, true), "most-expensive")
 })
 
 test("marks cheapest and most expensive prices independently", () => {
@@ -97,6 +116,8 @@ test("cycles sort fields and directions independently", () => {
   assert.equal(defaultProviderSort.field, "name")
   assert.equal(defaultProviderSort.direction, "asc")
   assert.equal(nextProviderSortField("name"), "input")
+  assert.equal(nextProviderSortField("cache"), "effective")
+  assert.equal(nextProviderSortField("effective"), "hit")
   assert.equal(nextProviderSortField("throughput"), "name")
   assert.equal(nextProviderSortDirection(defaultProviderSort).direction, "desc")
   assert.equal(providerSortFieldLabel("cache"), "Cache read")

@@ -10,6 +10,7 @@ import {
   groupProviders,
   inputOutputRatio,
   providerSlug,
+  requestServiceTier,
 } from "../src/openrouter.ts"
 import type { OpenRouterEndpoint } from "../src/types.ts"
 import { formatEffectivePrice } from "../src/format.ts"
@@ -28,7 +29,17 @@ test("extracts routable provider slugs", () => {
   assert.equal(providerSlug("anthropic"), "anthropic")
 })
 
-test("groups endpoint variants and preserves live metrics", () => {
+test("maps endpoint labels to canonical top-level service tiers", () => {
+  assert.equal(requestServiceTier("fireworks"), "default")
+  assert.equal(requestServiceTier("fireworks/us/spot"), "default")
+  assert.equal(requestServiceTier("fireworks/flex", "flex"), "flex")
+  assert.equal(requestServiceTier("baseten/fast", "priority"), "priority")
+  assert.equal(requestServiceTier("relace/prime", null), "priority")
+  assert.equal(requestServiceTier("deepinfra/turbo"), "priority")
+  assert.equal(requestServiceTier("fireworks/ultrafast", "ultrafast"), "ultrafast")
+})
+
+test("exposes every endpoint tag, including region and service-tier variants", () => {
   const providers = groupProviders([
     endpoint({ tag: "azure/global", provider_name: "Azure", pricing: { prompt: "0.000002", completion: "0.000004" } }),
     endpoint({
@@ -36,16 +47,50 @@ test("groups endpoint variants and preserves live metrics", () => {
       pricing: { prompt: "0.000001", completion: "0.000002", input_cache_read: "0.00000000441" },
     }),
     endpoint({ tag: "google-ai-studio/flex", provider_name: "Google AI Studio", service_tier: "flex" }),
+    endpoint({ tag: "google-ai-studio/priority", provider_name: "Google AI Studio", service_tier: "priority" }),
   ])
-  assert.equal(providers.length, 2)
+  assert.equal(providers.length, 4)
+
   const azure = providers.find((item) => item.slug === "azure")!
   assert.equal(azure.endpointTag, "azure")
-  assert.equal(azure.variantCount, 2)
+  assert.equal(azure.providerSlug, "azure")
+  assert.equal(azure.variantLabel, undefined)
+  assert.equal(azure.variantCount, 1)
   assert.equal(azure.cacheReadPrice, "0.00000000441")
   assert.equal(azure.latency, 800)
   assert.equal(azure.throughput, 42)
   assert.equal(azure.uptime30m, 99.9)
-  assert.equal(providers.find((item) => item.slug === "google-ai-studio")?.endpointTag, "google-ai-studio/flex")
+
+  const global = providers.find((item) => item.slug === "azure/global")!
+  assert.equal(global.endpointTag, "azure/global")
+  assert.equal(global.providerSlug, "azure")
+  assert.equal(global.variantLabel, "global")
+
+  const flex = providers.find((item) => item.slug === "google-ai-studio/flex")!
+  assert.equal(flex.variantLabel, "Flex")
+  assert.equal(flex.serviceTier, "flex")
+
+  const priority = providers.find((item) => item.slug === "google-ai-studio/priority")!
+  assert.equal(priority.variantLabel, "Priority")
+  assert.equal(priority.serviceTier, "priority")
+})
+
+test("labels nested variant, region, and tier segments", () => {
+  const [provider] = groupProviders([endpoint({ tag: "baseten/fp4/us/priority", service_tier: "priority" })])
+  assert.equal(provider.slug, "baseten/fp4/us/priority")
+  assert.equal(provider.providerSlug, "baseten")
+  assert.equal(provider.variantLabel, "fp4 · us · Priority")
+})
+
+test("groups duplicate tags but keeps distinct tiers separate", () => {
+  const providers = groupProviders([
+    endpoint({ tag: "openai/flex", service_tier: "flex", pricing: { prompt: "0.0000001", completion: "0.0000002" } }),
+    endpoint({ tag: "openai", pricing: { prompt: "0.0000002", completion: "0.0000004" } }),
+    endpoint({ tag: "openai", pricing: { prompt: "0.0000003", completion: "0.0000006" } }),
+  ])
+  assert.equal(providers.length, 2)
+  assert.equal(providers.find((item) => item.slug === "openai")?.variantCount, 2)
+  assert.equal(providers.find((item) => item.slug === "openai/flex")?.variantLabel, "Flex")
 })
 
 test("normalizes unavailable null prices for the RPC contract", () => {

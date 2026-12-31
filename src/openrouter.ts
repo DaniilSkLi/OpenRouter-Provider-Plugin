@@ -1,17 +1,54 @@
 import { endpointUrl, normalizeModelID } from "./model.ts"
-import type { OpenRouterEndpoint, ProviderInfo } from "./types.ts"
+import type { OpenRouterEndpoint, ProviderInfo, ServiceTier } from "./types.ts"
 
 export function providerSlug(tag: string): string {
   return tag.split("/", 1)[0]
 }
 
-function representative(endpoints: OpenRouterEndpoint[], slug: string): OpenRouterEndpoint {
+const tierLabels: Record<string, string> = {
+  flex: "Flex",
+  priority: "Priority",
+  fast: "Priority",
+  ultrafast: "Ultrafast",
+  turbo: "Turbo",
+  highspeed: "Highspeed",
+  prime: "Prime",
+}
+
+const requestTiers: Record<string, ServiceTier> = {
+  flex: "flex",
+  priority: "priority",
+  fast: "priority",
+  turbo: "priority",
+  highspeed: "priority",
+  prime: "priority",
+  ultrafast: "ultrafast",
+  default: "default",
+}
+
+/** Canonical top-level service_tier request value for an endpoint. */
+export function requestServiceTier(tag: string, serviceTier?: string | null): ServiceTier {
+  const canonical = (serviceTier ?? "").trim().toLowerCase()
+  if (canonical === "default" || canonical === "flex" || canonical === "priority" || canonical === "ultrafast") {
+    return canonical
+  }
+  const last = tag.split("/").filter(Boolean).at(-1)?.toLowerCase() ?? ""
+  return requestTiers[last] ?? "default"
+}
+
+/**
+ * Human-readable suffix for an endpoint tag's variant, region, and tier segments.
+ * The API uses `provider[/variant][/region][/tier]`, e.g. `google-vertex/global/flex`.
+ */
+export function providerVariantLabel(tag: string): string | undefined {
+  const segments = tag.split("/").slice(1).filter(Boolean)
+  if (segments.length === 0) return undefined
+  return segments.map((segment) => tierLabels[segment.toLowerCase()] ?? segment).join(" · ")
+}
+
+function representative(endpoints: OpenRouterEndpoint[]): OpenRouterEndpoint {
   return [...endpoints].sort((a, b) => {
-    const score = (endpoint: OpenRouterEndpoint) => {
-      let value = endpoint.tag === slug ? 0 : endpoint.service_tier == null || endpoint.service_tier === "default" ? 1 : 2
-      if (endpoint.status !== undefined && endpoint.status !== 0) value += 10
-      return value
-    }
+    const score = (endpoint: OpenRouterEndpoint) => endpoint.status !== undefined && endpoint.status !== 0 ? 1 : 0
     return score(a) - score(b)
   })[0]
 }
@@ -23,19 +60,22 @@ function firstMetric<K extends keyof OpenRouterEndpoint>(
   return endpoints.find((endpoint) => endpoint[key] != null)?.[key]
 }
 
-/** Group region and service-tier endpoints into the provider slugs OpenRouter can route to. */
+/**
+ * Expose every routable endpoint tag as its own entry. OpenRouter lists region and
+ * service-tier endpoints separately, and only the full tag (for example
+ * `google-vertex/global/flex`) opts into a non-default tier when used in `provider.only`.
+ */
 export function groupProviders(endpoints: OpenRouterEndpoint[]): ProviderInfo[] {
   const groups = new Map<string, OpenRouterEndpoint[]>()
   for (const endpoint of endpoints) {
     if (!endpoint || typeof endpoint.tag !== "string" || !endpoint.tag) continue
-    const slug = providerSlug(endpoint.tag)
-    const group = groups.get(slug) ?? []
+    const group = groups.get(endpoint.tag) ?? []
     group.push(endpoint)
-    groups.set(slug, group)
+    groups.set(endpoint.tag, group)
   }
 
-  return [...groups.entries()].map(([slug, group]) => {
-    const endpoint = representative(group, slug)
+  return [...groups.entries()].map(([tag, group]) => {
+    const endpoint = representative(group)
     const scalar = (value: unknown): number | undefined => {
       if (typeof value === "number" && Number.isFinite(value)) return value
       if (typeof value === "object" && value !== null && "p50" in value) {
@@ -45,9 +85,12 @@ export function groupProviders(endpoints: OpenRouterEndpoint[]): ProviderInfo[] 
       return undefined
     }
     const provider: ProviderInfo = {
-      slug,
-      name: endpoint.provider_name || endpoint.name.split("|", 1)[0].trim() || slug,
-      endpointTag: endpoint.tag,
+      slug: tag,
+      name: endpoint.provider_name || endpoint.name.split("|", 1)[0].trim() || providerSlug(tag),
+      endpointTag: tag,
+      providerSlug: providerSlug(tag),
+      variantLabel: providerVariantLabel(tag),
+      serviceTier: endpoint.service_tier ?? undefined,
       variantCount: group.length,
       status: endpoint.status,
       quantization: endpoint.quantization,
@@ -61,7 +104,7 @@ export function groupProviders(endpoints: OpenRouterEndpoint[]): ProviderInfo[] 
     }
     // JSON-schema RPC validation treats present undefined properties as invalid.
     return Object.fromEntries(Object.entries(provider).filter(([, value]) => value !== undefined)) as ProviderInfo
-  }).sort((a, b) => a.name.localeCompare(b.name))
+  }).sort((a, b) => a.name.localeCompare(b.name) || (a.variantLabel ?? "").localeCompare(b.variantLabel ?? ""))
 }
 
 const STATS_BASE = "https://openrouter.ai/api/frontend/v1/public/stats"

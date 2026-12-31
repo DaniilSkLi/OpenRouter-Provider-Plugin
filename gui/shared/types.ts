@@ -30,6 +30,9 @@ export interface ProviderInfo {
   slug: string
   name: string
   endpointTag: string
+  providerSlug?: string
+  variantLabel?: string
+  serviceTier?: string | null
   variantCount: number
   status?: number
   quantization?: string | null

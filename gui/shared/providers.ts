@@ -14,6 +14,31 @@ export type PriceKey = "promptPrice" | "completionPrice" | "cacheReadPrice"
 export type StatKey = PriceKey | "effectivePrice" | "cacheHitRate"
 export type PriceExtreme = "cheapest" | "most-expensive" | undefined
 
+export function descendantEndpointTags(providers: ProviderInfo[], tag: string): string[] {
+  const prefix = `${tag}/`
+  return [...new Set(providers.map((provider) => provider.slug).filter((slug) => slug.startsWith(prefix)))]
+}
+
+const requestTiers: Record<string, string> = {
+  flex: "flex",
+  priority: "priority",
+  fast: "priority",
+  turbo: "priority",
+  highspeed: "priority",
+  prime: "priority",
+  ultrafast: "ultrafast",
+  default: "default",
+}
+
+export function requestServiceTier(tag: string, serviceTier?: string | null): string {
+  const canonical = (serviceTier ?? "").trim().toLowerCase()
+  if (canonical === "default" || canonical === "flex" || canonical === "priority" || canonical === "ultrafast") {
+    return canonical
+  }
+  const last = tag.split("/").filter(Boolean).at(-1)?.toLowerCase() ?? ""
+  return requestTiers[last] ?? "default"
+}
+
 export const providerSortOptions: ReadonlyArray<{ value: ProviderSort; label: string }> = [
   { value: "name", label: "Provider name" },
   { value: "effective", label: "Effective price" },

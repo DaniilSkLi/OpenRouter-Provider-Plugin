@@ -2,7 +2,14 @@ import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { formatCacheHitRate, formatEffectivePrice, formatPrice, metricsLine } from "./shared/format.ts"
 import { isOpenRouterModel, normalizeModelID, shortModelID } from "./shared/model.ts"
-import { priceExtreme, priceExtremes, providerSortOptions, sortProviders } from "./shared/providers.ts"
+import {
+  descendantEndpointTags,
+  priceExtreme,
+  priceExtremes,
+  providerSortOptions,
+  requestServiceTier,
+  sortProviders,
+} from "./shared/providers.ts"
 import type { PriceExtreme, PriceKey, ProviderSort } from "./shared/providers.ts"
 import type { ProviderInfo } from "./shared/types.ts"
 
@@ -186,7 +193,14 @@ export default plugin.defineWindow<{ refreshIntervalMs?: number }>((ctx) => {
     changed.Fire()
     try {
       if (provider) {
-        await rpc("select", { modelID: id, provider: provider.slug, providerName: provider.name })
+        await rpc("select", {
+          modelID: id,
+          provider: provider.slug,
+          providerName: provider.name,
+          match: "exact",
+          serviceTier: requestServiceTier(provider.endpointTag, provider.serviceTier),
+          ignoreTags: descendantEndpointTags(providers, provider.slug),
+        })
         selected = provider.slug
         publishBadge()
         Toast.Success(
@@ -245,7 +259,7 @@ export default plugin.defineWindow<{ refreshIntervalMs?: number }>((ctx) => {
         borderWidth: 1,
         cursor: "pointer",
         role: "button",
-        label: `${provider.name} provider`,
+        label: `${provider.name}${provider.variantLabel ? ` ${provider.variantLabel}` : ""} provider`,
         onPress: view.Handler(() => {
           void choose(provider, surface)
         }),
@@ -254,7 +268,7 @@ export default plugin.defineWindow<{ refreshIntervalMs?: number }>((ctx) => {
         ui.col({ gap: 6, w: "full" }, [
           ui.row({ gap: 8, align: "center", w: "full" }, [
             ui.text(active ? "●" : "○", { size: 12, color: active ? "status-success" : "text-weak" }),
-            ui.text(provider.name, { size: 13, weight: "semibold", wrap: true, grow: 1 }),
+            ui.text(provider.variantLabel ? `${provider.name} · ${provider.variantLabel}` : provider.name, { size: 13, weight: "semibold", wrap: true, grow: 1 }),
             ...(provider.variantCount > 1 ? [ui.badge({ text: `+${provider.variantCount - 1}` })] : []),
           ]),
           ui.row({ gap: 16, w: "full" }, [

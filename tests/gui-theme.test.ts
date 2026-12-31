@@ -1,44 +1,17 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
-import { createRequire } from "node:module"
 import { resolve } from "node:path"
 import test from "node:test"
-import { transformAsync } from "@babel/core"
-// @ts-expect-error Babel presets do not publish types in this dependency set.
-import typescript from "@babel/preset-typescript"
-// @ts-expect-error Babel presets do not publish types in this dependency set.
-import solid from "babel-preset-solid"
 import { build } from "esbuild"
-import { Window } from "happy-dom"
 import type { ProviderInfo } from "../src/types.ts"
 
 const compiled = await build({
-  entryPoints: [resolve("src/gui.tsx")],
+  entryPoints: [resolve("src/gui.ts")],
   bundle: true,
-  platform: "node",
+  platform: "neutral",
   format: "cjs",
-  target: "es2022",
-  external: ["@opencode/*", "solid-js", "solid-js/*"],
-  loader: { ".css": "text" },
+  target: "es2021",
+  external: ["@opencode/*", "@rune/*"],
   write: false,
-  plugins: [{
-    name: "opencode-gui-theme-test",
-    setup(builder) {
-      builder.onResolve({ filter: /\.css\?inline$/ }, (args) => ({
-        path: resolve(args.resolveDir, args.path.slice(0, -"?inline".length)),
-      }))
-      builder.onLoad({ filter: /\.tsx$/ }, async (args) => {
-        const source = await readFile(args.path, "utf8")
-        const transformed = await transformAsync(source, {
-          filename: args.path,
-          configFile: false,
-          babelrc: false,
-          presets: [[solid, { generate: "dom", moduleName: "solid-js/web" }], [typescript]],
-        })
-        return { contents: transformed?.code ?? source, loader: "js" }
-      })
-    },
-  }],
 })
 
 const code = compiled.outputFiles[0]?.text
@@ -65,127 +38,269 @@ const providers: ProviderInfo[] = [
   },
 ]
 
-test("Desktop rendering follows light and dark appearance changes", async () => {
-  const window = new Window({ url: "http://localhost/" })
-  const globals: Record<string, unknown> = {
-    window,
-    document: window.document,
-    navigator: window.navigator,
-    HTMLElement: window.HTMLElement,
-    Element: window.Element,
-    Node: window.Node,
-    Event: window.Event,
-    MouseEvent: window.MouseEvent,
-    CustomEvent: window.CustomEvent,
-    getComputedStyle: window.getComputedStyle.bind(window),
-  }
-  for (const [key, value] of Object.entries(globals)) {
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
-  }
+test("Electron-free GUI panel renders providers, prices, selection, and sorting through host services", async () => {
+  const previousSetInterval = globalThis.setInterval
+  const previousClearInterval = globalThis.clearInterval
+  let intervalCallback: (() => void) | undefined
+  globalThis.setInterval = ((callback: () => void) => {
+    intervalCallback = callback
+    return 0 as unknown as ReturnType<typeof setInterval>
+  }) as typeof setInterval
+  globalThis.clearInterval = (() => {}) as typeof clearInterval
 
-  let dispose: (() => void) | undefined
   try {
+    const { createRequire } = await import("node:module")
     const require = createRequire(import.meta.url)
-    const { createSignal } = require("solid-js") as typeof import("solid-js")
-    const { render } = require("solid-js/web") as typeof import("solid-js/web")
-    const [mode, setMode] = createSignal<"light" | "dark">("light")
-    const Panel = Symbol("Panel")
-    const Style = Symbol("Style")
+
+    const makeNode = (type: string) => (first: any, second?: any) => {
+      if (type === "text") return { type, text: first, props: second ?? {}, children: [] }
+      if (type === "loader" || type === "badge" || type === "iconButton" || type === "select") {
+        return { type, props: first ?? {}, children: [] }
+      }
+      return { type, props: first ?? {}, children: (second ?? []).flat(Infinity).filter(Boolean) }
+    }
+
+    const ui = {
+      col: makeNode("col"),
+      row: makeNode("row"),
+      text: makeNode("text"),
+      badge: makeNode("badge"),
+      iconButton: makeNode("iconButton"),
+      select: makeNode("select"),
+      listbox: makeNode("listbox"),
+      option: makeNode("option"),
+      loader: makeNode("loader"),
+    }
+
     const compiledModule = { exports: {} as { default?: { setup: (ctx: unknown) => void } } }
     const localRequire = (id: string): unknown => {
-      if (id === "@opencode/plugin/gui") return { Panel, Style, Plugin: { define: (value: unknown) => value } }
-      if (id === "@opencode/plugin/rpc") return { Rpc: { define: (value: unknown) => value } }
+      if (id === "@opencode/plugin") return { defineWindow: (setup: (ctx: unknown) => void) => ({ setup }) }
+      if (id === "@opencode/ui") return ui
       return require(id)
     }
     new Function("require", "module", "exports", code)(localRequire, compiledModule, compiledModule.exports)
     const plugin = compiledModule.exports.default
     assert.ok(plugin)
 
-    let panel: { render: (props: unknown) => unknown } | undefined
-    let css = ""
-    const ctx = {
-      options: {},
-      appearance: { mode },
-      client: {
-        credential: { list: async () => [] },
-        rpc: () => ({
-          providers: async () => ({ providers, selected: null }),
-          select: async () => ({ selected: "alpha" }),
-          clear: async () => ({ selected: null }),
-        }),
+    let panel: { render: (view: unknown, props: unknown) => any; title: string; wide: boolean } | undefined
+    let version = 0
+    const rpcCalls: Array<{ method: string; input: any }> = []
+    const toasts: Array<{ kind: string; title: string; description?: string }> = []
+    let selected: string | null = null
+    let credentialRequests = 0
+    let composerModel: { providerId: string; modelId: string; name: string } | null = {
+      providerId: "openrouter",
+      modelId: "deepseek/deepseek-v4.1-flash-1017",
+      name: "DeepSeek",
+    }
+
+    const Server = {
+      RequestAsync: async (method: string, path: string) => {
+        assert.equal(method, "GET")
+        assert.equal(path, "/api/credential")
+        credentialRequests++
+        return {
+          ok: true,
+          status: 200,
+          json: {
+            data: [{
+              active: true,
+              integrationID: "openrouter",
+              value: { type: "key", key: "test-key" },
+            }],
+          },
+          text: "",
+        }
       },
-      ui: {
-        IconButton: () => window.document.createElement("button"),
-        Loader: () => window.document.createElement("span"),
-      },
-      toast: { show: () => {} },
-      add: (type: symbol, value: unknown) => {
-        if (type === Panel) panel = value as typeof panel
-        if (type === Style) css = String(value)
+      RpcAsync: async (rpcId: string, method: string, input: any) => {
+        assert.equal(rpcId, "opencode-openrouter-provider")
+        rpcCalls.push({ method, input })
+        if (method === "providers") {
+          return {
+            ok: true,
+            status: 200,
+            json: { output: { modelID: input.modelID ?? "most-recent", providers, selected } },
+            text: "",
+          }
+        }
+        if (method === "select") {
+          selected = input.provider
+          return { ok: true, status: 200, json: { output: { selected } }, text: "" }
+        }
+        if (method === "clear") {
+          selected = null
+          return { ok: true, status: 200, json: { output: { selected: null } }, text: "" }
+        }
+        throw new Error(`Unexpected RPC method: ${method}`)
       },
     }
+
+    const Composer = { Model: () => composerModel }
+    const Toast = {
+      Success: (title: string, description?: string) => toasts.push({ kind: "success", title, description }),
+      Info: (title: string, description?: string) => toasts.push({ kind: "info", title, description }),
+      Error: (title: string, description?: string) => toasts.push({ kind: "error", title, description }),
+    }
+
+    const ctx = {
+      id: "openrouter-provider",
+      options: { refreshIntervalMs: 60_000 },
+      CreateSignal: () => ({
+        Version: () => version,
+        Fire: () => { version++ },
+        Connect: () => ({ Connected: true, Disconnect: () => {} }),
+        Once: () => ({ Connected: true, Disconnect: () => {} }),
+        Wait: async () => undefined,
+      }),
+      GetService: (name: string) => {
+        if (name === "Composer") return Composer
+        if (name === "Server") return Server
+        if (name === "Toast") return Toast
+        throw new Error(`Unexpected service: ${name}`)
+      },
+      AddPanel: (spec: typeof panel) => {
+        panel = spec
+        return { Withdraw: () => {}, Refresh: () => {} }
+      },
+    }
+
     plugin.setup(ctx)
     assert.ok(panel)
+    assert.equal(panel.title, "OpenRouter")
+    assert.equal(panel.wide, true)
+    assert.ok(intervalCallback)
 
-    const style = window.document.createElement("style")
-    style.textContent = css
-    window.document.head.appendChild(style)
-    dispose = render(() => panel!.render({
-      screen: { composer: { model: () => ({ providerID: "openrouter", modelID: "deepseek/deepseek-v4.1-flash-1017" }) } },
-    }) as any, window.document.body as any)
-    await new Promise((resolve) => setTimeout(resolve, 0))
-
-    const normalizeColor = (value: string): string => {
-      const probe = window.document.createElement("span")
-      probe.style.color = value
-      window.document.body.appendChild(probe)
-      const normalized = window.getComputedStyle(probe).color
-      probe.remove()
-      return normalized
+    const view = {
+      dark: false,
+      reducedMotion: false,
+      Memo: (_key: string, _version: unknown, build: () => any) => build(),
+      Handler: (callback: (event: any) => any) => callback,
     }
-    const assertColor = (actual: string, expected: string, label: string) => {
-      assert.ok(actual, `${label} has a computed color`)
-      assert.equal(normalizeColor(actual), normalizeColor(expected), label)
+    const props = {
+      sessionId: "session-test",
+      directory: "/tmp/project",
+      active: true,
+      placement: "side",
+      width: 400,
+      height: 600,
     }
-
-    const cases = [
-      {
-        mode: "light" as const,
-        optionBackground: "#ffffff",
-        optionText: "#111827",
-        cheapest: "#15803d",
-        expensive: "#b91c1c",
-      },
-      {
-        mode: "dark" as const,
-        optionBackground: "#1f2937",
-        optionText: "#f9fafb",
-        cheapest: "#4ade80",
-        expensive: "#f87171",
-      },
-    ]
-
-    for (const expected of cases) {
-      setMode(expected.mode)
-      await new Promise((resolve) => setTimeout(resolve, 0))
-      const panelElement = window.document.querySelector(".orp-panel")
-      const option = window.document.querySelector("#orp-sort-field option")
-      const cheapest = window.document.querySelector('[data-price-extreme="cheapest"]')
-      const expensive = window.document.querySelector('[data-price-extreme="most-expensive"]')
-      assert.ok(panelElement)
-      assert.ok(option)
-      assert.ok(cheapest)
-      assert.ok(expensive)
-      assert.equal(panelElement.getAttribute("data-appearance"), expected.mode)
-      assert.equal(window.getComputedStyle(panelElement).colorScheme, expected.mode)
-      assertColor(window.getComputedStyle(option).backgroundColor, expected.optionBackground, `${expected.mode} dropdown background`)
-      assertColor(window.getComputedStyle(option).color, expected.optionText, `${expected.mode} dropdown text`)
-      assertColor(window.getComputedStyle(cheapest).color, expected.cheapest, `${expected.mode} cheapest price`)
-      assertColor(window.getComputedStyle(expensive).color, expected.expensive, `${expected.mode} most expensive price`)
+    const settle = async () => {
+      for (let i = 0; i < 12; i++) await Promise.resolve()
+      await new Promise((done) => setTimeout(done, 0))
     }
-    assert.equal(window.document.querySelectorAll(".orp-list .orp-choice").length, providers.length)
+    const walk = (node: any, visit: (node: any) => void) => {
+      if (!node) return
+      visit(node)
+      for (const child of node.children ?? []) walk(child, visit)
+    }
+    const findAll = (tree: any, predicate: (node: any) => boolean) => {
+      const found: any[] = []
+      walk(tree, (node) => {
+        if (predicate(node)) found.push(node)
+      })
+      return found
+    }
+    const allText = (tree: any) => findAll(tree, (node) => node.type === "text").map((node) => node.text)
+    const optionByText = (tree: any, text: string) =>
+      findAll(tree, (node) => node.type === "option" && allText(node).includes(text))[0]
+
+    // Initial render schedules the provider lookup through the host RPC.
+    panel.render(view, props)
+    await settle()
+    const tree = panel.render(view, props)
+    assert.equal(credentialRequests, 1)
+    const providerCall = rpcCalls.find((call) => call.method === "providers")
+    assert.ok(providerCall)
+    assert.equal(providerCall.input.modelID, "deepseek/deepseek-v4.1-flash-1017")
+    assert.equal(providerCall.input.apiKey, "test-key")
+
+    assert.ok(allText(tree).includes("Provider routing"))
+    assert.ok(allText(tree).includes("deepseek/deepseek-v4.1-flash-1017"))
+    const automatic = optionByText(tree, "Automatic routing")
+    assert.equal(automatic.props.selected, true)
+    const options = findAll(tree, (node) => node.type === "option")
+    assert.equal(options.length, 3)
+    assert.equal(optionByText(tree, "Alpha").props.selected, false)
+    assert.equal(optionByText(tree, "Beta").props.selected, false)
+
+    const priceNodes = findAll(tree, (node) => node.type === "text" && /^\$\d/.test(String(node.text)))
+    const priceColor = (text: string) => priceNodes.find((node) => node.text === text)?.props.color
+    assert.equal(priceColor("$1.00"), "status-success")
+    assert.equal(priceColor("$2.00"), "status-success")
+    assert.equal(priceColor("$0.10"), "status-success")
+    assert.equal(priceColor("$3.00"), "status-danger")
+    assert.equal(priceColor("$6.00"), "status-danger")
+    assert.equal(priceColor("$0.30"), "status-danger")
+
+    const selectNodes = findAll(tree, (node) => node.type === "select")
+    assert.equal(selectNodes.length, 2)
+    assert.equal(selectNodes[0].props.value, "name")
+    assert.deepEqual(selectNodes[0].props.options.map((option: any) => option.value), [
+      "name",
+      "input",
+      "output",
+      "cache",
+      "latency",
+      "throughput",
+    ])
+    assert.deepEqual(selectNodes[1].props.options.map((option: any) => option.label), ["A–Z", "Z–A"])
+
+    // Selecting a provider calls the shared server RPC and updates the panel.
+    optionByText(tree, "Alpha").props.onPress()
+    await settle()
+    const selectCall = [...rpcCalls].reverse().find((call) => call.method === "select")
+    assert.ok(selectCall)
+    assert.equal(selectCall.input.provider, "alpha")
+    assert.equal(selectCall.input.providerName, "Alpha")
+    assert.equal(selectCall.input.match, "exact")
+    assert.deepEqual(selectCall.input.ignoreTags, [])
+    let selectedTree = panel.render(view, props)
+    assert.equal(optionByText(selectedTree, "Automatic routing").props.selected, false)
+    assert.equal(optionByText(selectedTree, "Alpha").props.selected, true)
+    assert.equal(toasts[0]?.kind, "success")
+    assert.match(toasts[0]?.title ?? "", /Alpha selected/)
+
+    // Restoring automatic routing clears the pin.
+    optionByText(selectedTree, "Automatic routing").props.onPress()
+    await settle()
+    assert.ok(rpcCalls.some((call) => call.method === "clear"))
+    selectedTree = panel.render(view, props)
+    assert.equal(optionByText(selectedTree, "Automatic routing").props.selected, true)
+    assert.equal(optionByText(selectedTree, "Alpha").props.selected, false)
+
+    // Sorting changes field and direction through host selects.
+    selectNodes[0].props.onChange({ value: "input" })
+    let sortedTree = panel.render(view, props)
+    let providerOptions = findAll(sortedTree, (node) => node.type === "option").slice(1)
+    assert.deepEqual(providerOptions.map((node) => allText(node).find((text: string) => text === "Alpha" || text === "Beta")), ["Alpha", "Beta"])
+    const orderSelect = findAll(sortedTree, (node) => node.type === "select")[1]
+    assert.deepEqual(orderSelect.props.options.map((option: any) => option.label), ["Lowest first", "Highest first"])
+    orderSelect.props.onChange({ value: "desc" })
+    sortedTree = panel.render(view, props)
+    providerOptions = findAll(sortedTree, (node) => node.type === "option").slice(1)
+    assert.deepEqual(providerOptions.map((node) => allText(node).find((text: string) => text === "Alpha" || text === "Beta")), ["Beta", "Alpha"])
+
+    // Without an OpenRouter model in the composer the panel shows guidance and does not fetch providers.
+    composerModel = { providerId: "anthropic", modelId: "claude", name: "Claude" }
+    const callsBeforeOther = rpcCalls.length
+    const otherTree = panel.render(view, props)
+    await settle()
+    assert.ok(allText(otherTree).includes("No OpenRouter model selected"))
+    assert.ok(allText(otherTree).includes("Select an OpenRouter model in the composer to compare and pin its upstream providers."))
+    assert.equal(rpcCalls.length, callsBeforeOther)
+
+    // On a new session the composer cannot name a model yet; the server falls back to the most recent one.
+    composerModel = null
+    panel.render(view, props)
+    await settle()
+    const fallbackTree = panel.render(view, props)
+    const fallbackCall = [...rpcCalls].reverse().find((call) => call.method === "providers")
+    assert.ok(fallbackCall)
+    assert.equal(fallbackCall.input.modelID, undefined)
+    assert.ok(allText(fallbackTree).includes("most-recent"))
+    assert.ok(optionByText(fallbackTree, "Automatic routing"))
   } finally {
-    dispose?.()
-    window.close()
+    globalThis.setInterval = previousSetInterval
+    globalThis.clearInterval = previousClearInterval
   }
 })

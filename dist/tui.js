@@ -10,13 +10,15 @@ import { createElement as _$createElement } from "@opentui/solid";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 
 // src/credentials.ts
+function activeOpenRouterKey(credentials) {
+  const credential = credentials.find(
+    (item) => item.active && item.integrationID?.toLowerCase() === "openrouter" && item.value?.type === "key" && item.value.key
+  );
+  return credential?.value?.key;
+}
 async function openRouterKey(client, environment) {
   const credentials = await client.credential.list().catch(() => []);
-  const credential = credentials.find(
-    (item) => item.active && item.integrationID.toLowerCase() === "openrouter" && item.value.type === "key" && item.value.key
-  );
-  if (credential?.value.type === "key" && credential.value.key) return credential.value.key;
-  return environment?.OPENROUTER_API_KEY;
+  return activeOpenRouterKey(credentials) ?? environment?.OPENROUTER_API_KEY;
 }
 
 // src/format.ts

@@ -20,3 +20,14 @@ await build({
     },
   }],
 })
+
+await build({
+  entryPoints: ["src/gui.ts"],
+  bundle: true,
+  platform: "neutral",
+  format: "cjs",
+  target: "es2021",
+  external: ["@opencode/*", "@rune/*"],
+  outfile: "gui/init.js",
+  footer: { js: "module.exports = module.exports.default;" },
+})

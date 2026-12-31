@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-openrouter-provider"
+name = "OpenRouter Provider"
+version = "0.2.0"
+contract = "1.23"
+entry = "init.js"
+description = "Compare live OpenRouter upstream providers and pin one without fallbacks."
+capabilities = ["server-rpc"]

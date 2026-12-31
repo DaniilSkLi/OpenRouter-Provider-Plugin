@@ -1,0 +1,17 @@
+{
+  "extends": "./node_modules/@opencode/plugin/gui-experimental/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": [
+    "types/gui-globals.d.ts",
+    "src/gui.ts",
+    "src/credentials.ts",
+    "src/format.ts",
+    "src/model.ts",
+    "src/openrouter.ts",
+    "src/providers.ts",
+    "src/types.ts"
+  ]
+}

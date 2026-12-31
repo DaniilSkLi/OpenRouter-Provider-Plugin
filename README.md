@@ -17,7 +17,7 @@ An OpenCode terminal and Desktop plugin that lists the upstream providers for th
 
 ## Install
 
-Requires OpenCode 2.2.5 or newer. Desktop support uses OpenCode's experimental GUI plugin API.
+Requires OpenCode 2.7.0 or newer. Desktop support uses OpenCode's GUI plugin API (`gui/plugin.toml`).
 
 ### Ask your AI assistant
 
@@ -109,7 +109,7 @@ npm install
 npm run check
 ```
 
-The check runs typechecking, unit and RPC tests, the existing terminal build, and the Desktop CommonJS build. Core modules are independent of either renderer. Tests cover model normalization, endpoint grouping, authenticated fetches, formatting, persistence, Desktop RPC handlers, and hard-routing behavior. A DOM rendering test also switches the real Desktop panel between light and dark modes and verifies its computed dropdown, color-scheme, and price-highlight styles.
+The check runs typechecking, unit and RPC tests, the terminal build, and the Desktop GUI plugin build (`gui/init.js`). Core modules are independent of either renderer. Tests cover model normalization, endpoint grouping, authenticated fetches, formatting, persistence, Desktop RPC handlers, hard-routing behavior, and the Desktop panel's provider rendering, semantic price colors, selection, and sorting through mocked host services.
 
 The sidebar rendering and mouse-interaction check requires Node.js 26.4 or newer with native FFI enabled:
 

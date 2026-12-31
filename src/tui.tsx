@@ -3,12 +3,11 @@ import type { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/context"
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
 import { openRouterKey } from "./credentials.ts"
-import { formatCacheHitRate, formatEffectivePrice, formatPrice, metricsLine } from "./format.ts"
+import { formatPrice, metricsLine } from "./format.ts"
 import { isOpenRouterModel, normalizeModelID, shortModelID } from "./model.ts"
 import { fetchProviders, requestServiceTier } from "./openrouter.ts"
 import {
   defaultProviderSort,
-  defaultSortDirection,
   descendantEndpointTags,
   nextProviderSortDirection,
   nextProviderSortField,
@@ -148,13 +147,9 @@ async function openDialog(
 ): Promise<void> {
   const modelID = currentModel(ctx, currentSessionID(ctx))
   if (!modelID) {
-    await ctx.ui.dialog.select({
+    await ctx.ui.dialog.alert({
       title: "OpenRouter Provider",
-      options: [{
-        title: "No recent OpenRouter model",
-        value: undefined,
-        description: "Select an OpenRouter model in the composer. After it has been used once, /openrouter can use it in new sessions.",
-      }],
+      message: "Select an OpenRouter model first.",
     })
     return
   }
@@ -208,7 +203,7 @@ async function openDialog(
       ...sortProviders(providers, sort).map((provider) => ({
         title: `${selected === provider.slug ? "●" : "○"} ${providerLabel(provider)}${provider.variantCount > 1 ? ` (+${provider.variantCount - 1})` : ""}`,
         value: { provider } as Choice,
-        description: `Effective ${formatEffectivePrice(provider.effectivePrice)} /M · In ${formatPrice(provider.promptPrice)} · Out ${formatPrice(provider.completionPrice)} /M · Cache read ${formatPrice(provider.cacheReadPrice)} /M · Hit ${formatCacheHitRate(provider.cacheHitRate)}`,
+        description: `In ${formatPrice(provider.promptPrice)} · Out ${formatPrice(provider.completionPrice)} /M · Cache read ${formatPrice(provider.cacheReadPrice)} /M`,
         footer: metricsLine(provider),
       })),
     ]
@@ -220,8 +215,7 @@ async function openDialog(
     ctx.ui.dialog.set({ size: "xlarge" })
     const choice = await selection
     if (choice?.changeSortField) {
-      const field = nextProviderSortField(sort.field)
-      await openDialog(ctx, { field, direction: defaultSortDirection(field) }, providers)
+      await openDialog(ctx, { ...sort, field: nextProviderSortField(sort.field) }, providers)
     } else if (choice?.changeOrder) {
       await openDialog(ctx, nextProviderSortDirection(sort), providers)
     } else if (choice?.changeScope) {
@@ -333,7 +327,6 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
   }
 
   return (
-    <Show when={modelID()}>
     <box flexDirection="column" paddingTop={1} width="100%">
       <box flexDirection="row" gap={1} onMouseDown={() => setOpen((value) => !value)}>
         <text fg={theme().text.base}>{open() ? "▼" : "▶"}</text>
@@ -347,11 +340,10 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
         >↻</text>
       </box>
       <Show when={open()}>
+        <Show when={modelID()} fallback={<text fg={theme().text.muted}>Select an OpenRouter model.</text>}>
           <text fg={theme().text.muted} wrapMode="none">{shortModelID(modelID())}</text>
           <box flexDirection="column" onMouseDown={() => select()}>
-            <text fg={selected() ? theme().text.base : theme().text.feedback.success.base}>
-              {selected() ? "○ Automatic routing" : "● Automatic routing · fallbacks on"}
-            </text>
+            <text fg={selected() ? theme().text.base : theme().text.feedback.success.base}>{selected() ? "○" : "●"} Automatic routing</text>
             <box
               flexDirection="row"
               gap={1}
@@ -374,16 +366,17 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
               <text fg={theme().text.muted}>Variant:</text>
               <text fg={theme().text.action.primary.base}>{routingVariantLabel(routing().variant)} ▾</text>
             </box>
+            <Show when={!selected()}>
+              <text fg={theme().text.muted}>fallbacks enabled</text>
+            </Show>
           </box>
+          <text> </text>
           <text fg={theme().text.action.primary.base}>Endpoints ({sortedProviders().length}): </text>
           <box flexDirection="row" gap={1} onMouseDown={cycleMatch}>
             <text fg={theme().text.muted}>Pin scope:</text>
             <text fg={theme().text.action.primary.base}>{scopeLabel(match())} ▾</text>
           </box>
-          <box flexDirection="row" gap={1} onMouseDown={() => setSort((value) => {
-            const field = nextProviderSortField(value.field)
-            return { field, direction: defaultSortDirection(field) }
-          })}>
+          <box flexDirection="row" gap={1} onMouseDown={() => setSort((value) => ({ ...value, field: nextProviderSortField(value.field) }))}>
             <text fg={theme().text.muted}>Sort by:</text>
             <text fg={theme().text.action.primary.base}>{providerSortFieldLabel(sort().field)} ▾</text>
           </box>
@@ -399,8 +392,8 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
           <For each={sortedProviders()}>
             {(provider) => {
               const active = () => selected()?.provider === provider.slug
-              const color = (key: PriceKey, higherIsBetter = false) => {
-                const extreme = priceExtreme(provider, key, extremes(), higherIsBetter)
+              const color = (key: PriceKey) => {
+                const extreme = priceExtreme(provider, key, extremes())
                 return extreme === "cheapest" ? theme().text.feedback.success.base : extreme === "most-expensive" ? theme().text.feedback.error.base : theme().text.base
               }
               return (
@@ -409,11 +402,18 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
                     {active() ? "●" : "○"} {providerLabel(provider)}{provider.variantCount > 1 ? ` +${provider.variantCount - 1}` : ""}
                   </text>
                   <box flexDirection="column" paddingLeft={2}>
-                    <text fg={color("effectivePrice")}>Effective {formatEffectivePrice(provider.effectivePrice)} /M</text>
-                    <text fg={color("promptPrice")}>In {formatPrice(provider.promptPrice)} /M</text>
-                    <text fg={color("completionPrice")}>Out {formatPrice(provider.completionPrice)} /M</text>
-                    <text fg={color("cacheReadPrice")}>Cache read {formatPrice(provider.cacheReadPrice)} /M</text>
-                    <text fg={color("cacheHitRate", true)}>Cache hit rate {formatCacheHitRate(provider.cacheHitRate)}</text>
+                    <box flexDirection="row">
+                      <text fg={theme().text.base}>In </text>
+                      <text fg={color("promptPrice")}>{formatPrice(provider.promptPrice)}</text>
+                      <text fg={theme().text.base}> · Out </text>
+                      <text fg={color("completionPrice")}>{formatPrice(provider.completionPrice)}</text>
+                      <text fg={theme().text.base}> /M</text>
+                    </box>
+                    <box flexDirection="row">
+                      <text fg={theme().text.base}>Cache read </text>
+                      <text fg={color("cacheReadPrice")}>{formatPrice(provider.cacheReadPrice)}</text>
+                      <text fg={theme().text.base}> /M</text>
+                    </box>
                     <text fg={theme().text.muted} wrapMode="none">{metricsLine(provider)}</text>
                   </box>
                 </box>
@@ -422,10 +422,10 @@ function ProviderPanel(props: { ctx: Context; sessionID: string; refreshInterval
           </For>
           <Show when={updatedAt()}>
             <text fg={theme().text.muted}>30m metrics · click to pin</text>
+          </Show>
         </Show>
       </Show>
     </box>
-    </Show>
   )
 }
 

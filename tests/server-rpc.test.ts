@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { setup } from "../src/server.ts"
-import { clearEffectivePricingCache } from "../src/openrouter.ts"
 import { getSelection } from "../src/state.ts"
 
 test("Desktop RPC lists, selects, and clears providers using shared state", async () => {
@@ -11,35 +10,20 @@ test("Desktop RPC lists, selects, and clears providers using shared state", asyn
   const path = join(directory, "state.json")
   const previousPath = process.env.OPENCODE_OPENROUTER_STATE_PATH
   const previousFetch = globalThis.fetch
-  clearEffectivePricingCache()
   process.env.OPENCODE_OPENROUTER_STATE_PATH = path
   let authorization = ""
-  globalThis.fetch = async (url, init) => {
-    if (String(url).includes("/api/v1/models/")) {
-      authorization = new Headers(init?.headers).get("authorization") ?? ""
-      return Response.json({ data: { endpoints: [{
-        name: "Liquid | LFM",
-        provider_name: "Liquid",
-        tag: "liquid",
-        status: 0,
-        service_tier: "flex",
-        pricing: { prompt: "0.000001", completion: "0.000002", input_cache_read: "0.0000001" },
-        uptime_last_30m: 100,
-        latency_last_30m: 0.2,
-        throughput_last_30m: 25,
-      }] } })
-    }
-    assert.equal(new Headers(init?.headers).has("authorization"), false)
-    if (String(url).includes("/effective-pricing")) {
-      return Response.json({ data: { providerSummaries: [{
-        providerSlug: "liquid",
-        effectiveInputPrice: 1,
-        effectiveOutputPrice: 3,
-        cacheHitRate: 0.65,
-        totalTokens: 100,
-      }] } })
-    }
-    return Response.json({ data: { analytics: [] } })
+  globalThis.fetch = async (_url, init) => {
+    authorization = new Headers(init?.headers).get("authorization") ?? ""
+    return Response.json({ data: { endpoints: [{
+      name: "Liquid | LFM",
+      provider_name: "Liquid",
+      tag: "liquid",
+      status: 0,
+      pricing: { prompt: "0.000001", completion: "0.000002", input_cache_read: "0.0000001" },
+      uptime_last_30m: 100,
+      latency_last_30m: 0.2,
+      throughput_last_30m: 25,
+    }] } })
   }
 
   try {
@@ -57,9 +41,6 @@ test("Desktop RPC lists, selects, and clears providers using shared state", asyn
     assert.equal(initial.selected, null)
     assert.equal(initial.providers[0].slug, "liquid")
     assert.equal(initial.providers[0].cacheReadPrice, "0.0000001")
-    assert.equal(initial.providers[0].serviceTier, "flex")
-    assert.ok(Math.abs(initial.providers[0].effectivePrice - (10 * 1 + 3) / 11) < 1e-9)
-    assert.equal(initial.providers[0].cacheHitRate, 0.65)
 
     assert.deepEqual(await handlers.select({ modelID: "liquid/lfm:free", provider: "liquid", providerName: "Liquid" }), { selected: "liquid" })
     assert.equal(getSelection("liquid/lfm:free", path)?.providerName, "Liquid")
@@ -95,9 +76,9 @@ test("Desktop RPC resolves the most recent OpenRouter model when none is given",
   const previousPath = process.env.OPENCODE_OPENROUTER_STATE_PATH
   const previousFetch = globalThis.fetch
   process.env.OPENCODE_OPENROUTER_STATE_PATH = path
-  const requested: string[] = []
+  let requested = ""
   globalThis.fetch = async (url) => {
-    requested.push(String(url))
+    requested = String(url)
     return Response.json({ data: { endpoints: [] } })
   }
 
@@ -114,14 +95,14 @@ test("Desktop RPC resolves the most recent OpenRouter model when none is given",
     // Nothing remembered yet: no fetch, empty result, null model.
     const empty = await handlers.providers({})
     assert.deepEqual(empty, { modelID: null, providers: [], selected: null })
-    assert.equal(requested.length, 0)
+    assert.equal(requested, "")
 
     // A remembered session model drives the lookup when the composer has none.
     const { rememberSessionModel } = await import("../src/state.ts")
     rememberSessionModel("session-1", "openrouter", "liquid/lfm", path)
     const resolved = await handlers.providers({})
     assert.equal(resolved.modelID, "liquid/lfm")
-    assert.ok(requested.some((url) => url.includes("/models/liquid/lfm/endpoints")))
+    assert.ok(requested.includes("/models/liquid/lfm/endpoints"))
     await cleanup?.()
   } finally {
     globalThis.fetch = previousFetch
